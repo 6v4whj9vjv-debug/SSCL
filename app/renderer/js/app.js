@@ -1,35 +1,55 @@
 import { call, onEvent } from './api.js';
 import { $, icon, esc, openModal, toast, timeAgo } from './ui.js';
 
-const NAV = [
+// 左侧窄栏只放 4 个常用入口，其余全部收进「更多」抽屉
+const RAIL = [
   { id: 'home', label: '首页', icon: 'home' },
-  { id: 'versions', label: '游戏版本', icon: 'package' },
+  { id: 'versions', label: '游戏', icon: 'gamepad' },
+  { id: 'modpanel', label: '资源', icon: 'grid' },
+  { id: 'direct', label: '联机', icon: 'globe' },
+];
+
+const SHEET_GROUPS = [
   {
-    id: 'resources',
-    label: '资源管理',
-    icon: 'folder',
-    children: [
+    title: '游戏',
+    items: [
+      { id: 'versions', label: '游戏版本', icon: 'package' },
+      { id: 'downloads', label: '下载中心', icon: 'download', action: 'downloads' },
+      { id: 'servers', label: '服务器列表', icon: 'server' },
+    ],
+  },
+  {
+    title: '资源管理',
+    items: [
       { id: 'mods', label: '模组', icon: 'puzzle' },
       { id: 'resourcepacks', label: '资源包', icon: 'palette' },
       { id: 'shaderpacks', label: '光影包', icon: 'sparkles' },
       { id: 'saves', label: '存档', icon: 'archive' },
+      { id: 'modpanel', label: '资源库（在线下载）', icon: 'grid' },
     ],
   },
-  { id: 'modpanel', label: 'MOD 面板', icon: 'grid' },
-  { id: 'servers', label: '服务器', icon: 'server' },
   {
-    id: 'linkup',
-    label: '联机',
-    icon: 'link',
-    children: [
+    title: '联机',
+    items: [
       { id: 'direct', label: '直连星空', icon: 'sparkles' },
-      { id: 'linkup', label: '其他联机方式', icon: 'sliders' },
+      { id: 'linkup', label: '其他联机方式', icon: 'link' },
     ],
   },
-  { id: 'defaults', label: '默认配置', icon: 'sliders' },
-  { id: 'skins', label: '皮肤', icon: 'user' },
-  { id: 'settings', label: '设置', icon: 'gear' },
+  {
+    title: '个性化',
+    items: [
+      { id: 'skins', label: '皮肤', icon: 'user' },
+      { id: 'defaults', label: '默认配置', icon: 'sliders' },
+      { id: 'settings', label: '设置', icon: 'gear' },
+    ],
+  },
 ];
+
+const LABELS = (() => {
+  const map = { home: '首页', versions: '游戏版本', modpanel: '资源库', direct: '联机' };
+  for (const group of SHEET_GROUPS) for (const item of group.items) map[item.id] = item.label;
+  return map;
+})();
 
 const PAGE_MODULES = {
   home: './pages/home.js',
@@ -44,7 +64,8 @@ const PAGE_MODULES = {
   direct: './pages/direct.js',
   defaults: './pages/defaults.js',
   skins: './pages/skins.js',
-  settings: './pages/settings.js',};
+  settings: './pages/settings.js',
+};
 
 const state = {
   route: '',
@@ -52,64 +73,93 @@ const state = {
   params: {},
   appInfo: null,
   page: null,
-  groupOpen: { resources: true, linkup: true },
   unread: 0,
 };
 
 const viewport = $('#viewport');
 
 function renderNav() {
-  const nav = $('#nav');
-  nav.innerHTML = NAV.map((item) => {
-    if (!item.children) {
-      return `<button class="nav-item" data-route="${item.id}">
-        ${icon(item.icon)}<span>${esc(item.label)}</span>
-      </button>`;
-    }
-    const childIds = item.children.map((c) => c.id);
-    const expanded = state.groupOpen[item.id] || childIds.includes(state.route);
-    return `<div class="nav-group ${expanded ? 'open' : ''}" data-group="${item.id}">
-      <button class="nav-item" data-toggle="${item.id}">
-        ${icon(item.icon)}<span>${esc(item.label)}</span>
-        ${icon('chevronDown', 'class="nav-chev"')}
-      </button>
-      <div class="nav-children"><div>
-        ${item.children
-          .map(
-            (child) => `<button class="nav-item" data-route="${child.id}">
-              ${icon(child.icon)}<span>${esc(child.label)}</span>
-            </button>`,
-          )
-          .join('')}
-      </div></div>
-    </div>`;
-  }).join('');
-
-  nav.querySelectorAll('[data-route]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.route === state.route);
+  const rail = $('#railNav');
+  rail.innerHTML = RAIL.map(
+    (item) => `<button class="rail-item" data-route="${item.id}" title="${esc(item.label)}">
+      ${icon(item.icon)}<span>${esc(item.label)}</span>
+    </button>`,
+  ).join('');
+  rail.querySelectorAll('[data-route]').forEach((btn) => {
     btn.addEventListener('click', () => navigate(btn.dataset.route));
   });
-  nav.querySelectorAll('[data-toggle]').forEach((btn) => {
+
+  const body = $('#sheetBody');
+  body.innerHTML = SHEET_GROUPS.map(
+    (group) => `<div class="sheet-group">
+      <div class="g-title">${esc(group.title)}</div>
+      ${group.items
+        .map(
+          (item) => `<button class="sheet-item" data-route="${item.id}" data-action="${item.action || ''}">
+            ${icon(item.icon)}<span>${esc(item.label)}</span>
+          </button>`,
+        )
+        .join('')}
+    </div>`,
+  ).join('');
+  body.querySelectorAll('[data-route]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const id = btn.dataset.toggle;
-      state.groupOpen[id] = !state.groupOpen[id];
-      btn.closest('.nav-group').classList.toggle('open', state.groupOpen[id]);
+      closeSheet();
+      if (btn.dataset.action === 'downloads') {
+        openDownloads();
+        return;
+      }
+      navigate(btn.dataset.route);
     });
   });
+  markActive();
 }
 
 function markActive() {
-  const nav = $('#nav');
-  nav.querySelectorAll('[data-route]').forEach((btn) => {
-    const active = btn.dataset.route === state.route;
-    btn.classList.toggle('active', active);
-    if (active) {
-      const group = btn.closest('.nav-group');
-      if (group) group.classList.add('open');
-    }
+  const inSheet = !RAIL.some((item) => item.id === state.route);
+  document.querySelectorAll('#railNav [data-route]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.route === state.route);
   });
-  $('#btnBack').style.opacity = state.stack.length ? '1' : '0.35';
-  $('#btnBack').style.pointerEvents = state.stack.length ? 'auto' : 'none';
+  document.querySelectorAll('#sheetBody [data-route]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.route === state.route);
+  });
+  const more = $('#btnMore');
+  if (more) more.classList.toggle('has-active', inSheet);
+  const crumb = $('#crumb');
+  if (crumb) crumb.textContent = LABELS[state.route] || 'SSCL';
+  const back = $('#btnBack');
+  if (back) back.classList.toggle('show', state.stack.length > 0);
+}
+
+function openSheet() {
+  const sheet = $('#moreSheet');
+  const mask = $('#sheetMask');
+  mask.hidden = false;
+  requestAnimationFrame(() => {
+    sheet.classList.add('show');
+    mask.classList.add('show');
+  });
+  sheet.setAttribute('aria-hidden', 'false');
+}
+
+function closeSheet() {
+  const sheet = $('#moreSheet');
+  const mask = $('#sheetMask');
+  sheet.classList.remove('show');
+  mask.classList.remove('show');
+  sheet.setAttribute('aria-hidden', 'true');
+  setTimeout(() => {
+    if (!mask.classList.contains('show')) mask.hidden = true;
+  }, 220);
+}
+
+function sheetOpen() {
+  return $('#moreSheet').classList.contains('show');
+}
+
+async function openDownloads() {
+  const mod = await import('./pages/downloads.js');
+  mod.openDownloadCenter({ onInstalled: () => navigate('versions') });
 }
 
 async function navigate(id, params = {}, options = {}) {
@@ -170,10 +220,11 @@ function initTopbar() {
     });
   });
 
-  $('#btnDownload').addEventListener('click', async () => {
-    const mod = await import('./pages/downloads.js');
-    mod.openDownloadCenter({ onInstalled: () => navigate('versions') });
-  });
+  $('#btnDownload').addEventListener('click', openDownloads);
+
+  $('#btnMore').addEventListener('click', () => (sheetOpen() ? closeSheet() : openSheet()));
+  $('#btnSheetClose').addEventListener('click', closeSheet);
+  $('#sheetMask').addEventListener('click', closeSheet);
 
   $('#btnImport').addEventListener('click', async () => {
     try {
@@ -319,7 +370,9 @@ function initEvents() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       const layer = $('#modalLayer');
-      if (layer.classList.contains('show')) {
+      if (sheetOpen()) {
+        closeSheet();
+      } else if (layer.classList.contains('show')) {
         layer.classList.remove('show');
         layer.innerHTML = '';
       } else if (state.stack.length) {
@@ -337,8 +390,8 @@ async function boot() {
   try {
     state.appInfo = await call('app:info');
     const ver = state.appInfo.version;
-    const brandVer = document.querySelector('.brand-ver');
-    if (brandVer) brandVer.textContent = `v${ver}`;
+    const sheetVer = document.getElementById('sheetVer');
+    if (sheetVer) sheetVer.textContent = `v${ver} · 全部功能`;
     const bootVer = document.getElementById('bootVer');
     if (bootVer) bootVer.textContent = `v${ver}`;
   } catch (err) {

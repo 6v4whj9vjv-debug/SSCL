@@ -41,9 +41,13 @@
 
 ## 截图
 
-| 版本列表 | 资源面板 |
+| 首页 | 游戏版本 |
 | --- | --- |
-| ![版本](docs/screenshots/versions.png) | ![资源](docs/screenshots/explore.png) |
+| ![首页](docs/screenshots/home.png) | ![版本](docs/screenshots/versions.png) |
+
+| 资源面板 | 联机 |
+| --- | --- |
+| ![资源](docs/screenshots/explore.png) | ![联机](docs/screenshots/linkup.png) |
 
 | 设置与检查更新 | 首次启动向导（一键包） |
 | --- | --- |

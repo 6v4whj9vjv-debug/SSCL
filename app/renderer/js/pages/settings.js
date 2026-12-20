@@ -91,7 +91,14 @@ export async function mount(container, ctx) {
         <div class="panel">
           <div class="panel-head"><h3>关于</h3></div>
           <div class="pad">
-            <div class="kv"><span>启动器</span><span>SSCL ${esc(settings.version || '0.1.1')}</span></div>
+            <div class="about-brand">
+              <img src="../assets/icon.png" alt="SSCL" draggable="false" />
+              <div>
+                <div class="about-name">SSCL</div>
+                <div class="about-note">干净、无广告的 Minecraft 启动器</div>
+              </div>
+            </div>
+            <div class="kv"><span>启动器</span><span>SSCL ${esc(settings.version || '')}</span></div>
             <div class="kv"><span>运行环境</span><span>Electron · Windows</span></div>
             <div class="kv"><span>配置目录</span><span class="selectable" style="max-width:260px">${esc(ctx.appInfo ? ctx.appInfo.userData : '')}</span></div>
             <div class="kv"><span>已安装版本</span><span>${stats.versionCount} 个</span></div>

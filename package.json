@@ -1,7 +1,7 @@
 {
   "name": "sscl",
   "productName": "SSCL",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "SSCL - 一个干净、无广告的 Minecraft 启动器（自研整合包发行版）",
   "main": "app/main.js",
   "author": "jiuciuij",
@@ -57,7 +57,9 @@
     "protocols": [
       {
         "name": "SSCL 联机邀请",
-        "schemes": ["sscl"]
+        "schemes": [
+          "sscl"
+        ]
       }
     ],
     "publish": [
@@ -72,11 +74,15 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         },
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },

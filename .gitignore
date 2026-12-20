@@ -25,6 +25,11 @@ updates/
 Thumbs.db
 *.swp
 
+# 一次性对比截图，不入库
+docs/screenshots/old/
+docs/screenshots/new/
+docs/screenshots/compare/
+
 # 临时文件
 *.tmp
 *.bak
