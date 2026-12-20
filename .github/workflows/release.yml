@@ -54,10 +54,8 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}" -replace '^v', ''
-          node scripts/changelog-section.js $tag > release-notes.md
-          if (-not (Test-Path release-notes.md) -or (Get-Item release-notes.md).Length -eq 0) {
-            "## SSCL ${{ github.ref_name }}" | Out-File -Encoding utf8 release-notes.md
-          }
+          node scripts/changelog-section.js $tag | Out-File -Encoding utf8 release-notes.md
+          Get-Content release-notes.md | Select-Object -First 5
 
       - name: 上传产物到 Release
         uses: softprops/action-gh-release@v2

@@ -12,8 +12,10 @@ const lines = text.split(/\r?\n/);
 
 const start = lines.findIndex((line) => new RegExp(`^##\\s*\\[?v?${version.replace(/\./g, '\\.')}\\]?`, 'i').test(line));
 if (start < 0) {
-  console.error(`CHANGELOG.md 里没有找到版本 ${version} 的段落`);
-  process.exit(1);
+  // 没写 CHANGELOG 也不该让发布流程挂掉：给一段兜底说明
+  console.error(`CHANGELOG.md 里没有版本 ${version} 的段落，使用兜底说明`);
+  process.stdout.write(`## SSCL v${version}\n\n本次发布的具体改动见提交记录与 README。\n`);
+  process.exit(0);
 }
 let end = lines.length;
 for (let i = start + 1; i < lines.length; i += 1) {
