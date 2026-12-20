@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 下载与更新日志
+    url: https://github.com/6v4whj9vjv-debug/SSCL/releases
+    about: 安装包、历史版本、每个版本改了什么
+  - name: 使用文档与常见问题
+    url: https://github.com/6v4whj9vjv-debug/SSCL#常见问题
+    about: Java、NeoForge、联机中继、崩溃日志先看这里

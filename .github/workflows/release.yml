@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # 国内镜像：Electron 与 electron-builder 的二进制都从 npmmirror 取，避免 GitHub 原始地址超时
+  ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
+  ELECTRON_BUILDER_BINARIES_MIRROR: https://npmmirror.com/mirrors/electron-builder-binaries/
+  # 关闭代码签名（没有证书）
+  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+jobs:
+  windows:
+    name: Windows（安装版 + 绿色版）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: 缓存 Electron / electron-builder 二进制
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}\sscl-cache\electron
+            ${{ runner.temp }}\sscl-cache\electron-builder
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: ${{ runner.os }}-electron-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 语法检查
+        run: npm run check
+
+      - name: 打包（setup + portable）
+        run: npm run build
+        env:
+          SSCL_CACHE_ROOT: ${{ runner.temp }}\sscl-cache
+
+      - name: 生成 Release 说明（取 CHANGELOG 对应版本）
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          node scripts/changelog-section.js $tag > release-notes.md
+          if (-not (Test-Path release-notes.md) -or (Get-Item release-notes.md).Length -eq 0) {
+            "## SSCL ${{ github.ref_name }}" | Out-File -Encoding utf8 release-notes.md
+          }
+
+      - name: 上传产物到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          files: |
+            dist/SSCL-*-setup.exe
+            dist/SSCL-*-portable.exe
+
+      - name: 归档构建产物（排查用）
+        uses: actions/upload-artifact@v4
+        with:
+          name: sscl-windows-${{ github.ref_name }}
+          path: |
+            dist/SSCL-*-setup.exe
+            dist/SSCL-*-portable.exe
+          retention-days: 14
+
+  macos:
+    name: macOS（dmg，未签名，可失败）
+    runs-on: macos-latest
+    # 没有签名与公证，仅验证能构建；失败不影响 Windows 发布
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: 构建 dmg
+        run: npx electron-builder --mac dmg --publish never -c.mac.identity=null
+      - name: 归档
+        uses: actions/upload-artifact@v4
+        with:
+          name: sscl-macos-${{ github.ref_name }}
+          path: dist/*.dmg
+          retention-days: 7
+          if-no-files-found: ignore
+
+  linux:
+    name: Linux（AppImage，可失败）
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: 构建 AppImage
+        run: npx electron-builder --linux AppImage --publish never
+      - name: 归档
+        uses: actions/upload-artifact@v4
+        with:
+          name: sscl-linux-${{ github.ref_name }}
+          path: dist/*.AppImage
+          retention-days: 7
+          if-no-files-found: ignore

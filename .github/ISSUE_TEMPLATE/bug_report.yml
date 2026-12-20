@@ -1,0 +1,80 @@
+name: Bug 报告
+description: 启动失败、崩溃、界面异常等问题的反馈
+title: '[Bug] '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        为了让问题能被快速定位，请把下面的信息填全。缺日志路径的 issue 通常只能靠猜，会很慢。
+  - type: input
+    id: version
+    attributes:
+      label: SSCL 版本
+      description: 设置 → 关于 里显示的版本，例如 0.1.1（不要只写"最新版"）
+      placeholder: '0.1.1'
+    validations:
+      required: true
+  - type: dropdown
+    id: package
+    attributes:
+      label: 使用的安装包
+      options:
+        - SSCL-x.x.x-setup.exe（安装版）
+        - SSCL-x.x.x-portable.exe（绿色版）
+        - SSCL-x.x.x-full-setup.exe（一键包）
+        - 源码运行（npm start）
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统
+      placeholder: 'Windows 11 23H2 x64'
+    validations:
+      required: true
+  - type: input
+    id: java
+    attributes:
+      label: Java 版本与路径
+      description: 设置页里显示的 Java；一键包用户写"自带 Java"即可
+      placeholder: 'Java 21.0.11 - C:\Program Files\Java\jdk-21.0.11\bin\java.exe'
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从打开启动器开始，一步一步写
+      placeholder: |
+        1. 打开 SSCL，进入版本列表
+        2. 点 neoforge-21.1.268 的启动
+        3. 黑屏约 5 秒后启动器消失
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果 / 实际结果
+      placeholder: |
+        期望：进入游戏主菜单
+        实际：启动器弹窗显示退出码 -1
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 启动日志路径
+      description: 崩溃弹窗里有「打开日志目录」，路径形如 `<游戏目录>\logs\sscl-<版本>-<时间>.log`
+      placeholder: 'D:\SSCL\.minecraft\logs\sscl-neoforge-21.1.268-1797773845931.log'
+    validations:
+      required: true
+  - type: textarea
+    id: crash
+    attributes:
+      label: 崩溃报告（可选）
+      description: `<游戏目录>\crash-reports\` 里最新报告的头部，包含 `Description:` 那几行
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: 截图 / 录屏 / 其它线索
+      description: 有截图直接粘贴进来
