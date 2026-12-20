@@ -1,0 +1,99 @@
+{
+  "name": "sscl",
+  "productName": "SSCL",
+  "version": "0.1.1",
+  "description": "SSCL - 一个干净、无广告的 Minecraft 启动器（自研整合包发行版）",
+  "main": "app/main.js",
+  "author": "jiuciuij",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/6v4whj9vjv-debug/SSCL.git"
+  },
+  "homepage": "https://github.com/6v4whj9vjv-debug/SSCL#readme",
+  "bugs": {
+    "url": "https://github.com/6v4whj9vjv-debug/SSCL/issues"
+  },
+  "keywords": [
+    "minecraft",
+    "launcher",
+    "electron",
+    "neoforge",
+    "modpack"
+  ],
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "check": "node scripts/check.js",
+    "pack": "node scripts/build.js --dir",
+    "build": "node scripts/build.js",
+    "build:offline": "node scripts/pack-offline.js",
+    "release": "node scripts/release.js",
+    "notes": "node scripts/changelog-section.js",
+    "cli": "node cli.js"
+  },
+  "dependencies": {
+    "adm-zip": "0.5.16"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.sscl.launcher",
+    "productName": "SSCL",
+    "copyright": "Copyright © 2026 SSCL",
+    "directories": {
+      "output": "dist"
+    },
+    "electronDownload": {
+      "cache": "D:\\开发缓存\\electron",
+      "mirror": "https://npmmirror.com/mirrors/electron/"
+    },
+    "files": [
+      "app/**/*",
+      "package.json"
+    ],
+    "protocols": [
+      {
+        "name": "SSCL 联机邀请",
+        "schemes": ["sscl"]
+      }
+    ],
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://example.invalid/sscl-updates",
+        "channel": "latest"
+      }
+    ],
+    "win": {
+      "icon": "app/assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "SSCL",
+      "installerIcon": "app/assets/icon.ico",
+      "uninstallerIcon": "app/assets/icon.ico",
+      "installerHeaderIcon": "app/assets/icon.ico",
+      "artifactName": "SSCL-${version}-setup.exe"
+    },
+    "portable": {
+      "artifactName": "SSCL-${version}-portable.exe"
+    }
+  }
+}

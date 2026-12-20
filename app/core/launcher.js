@@ -1,0 +1,561 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawn, execFile } = require('child_process');
+const AdmZip = require('adm-zip');
+const { resolveVersion, ruleAllowed, libraryPath } = require('./versions');
+const gameContent = require('./content');
+const appinfo = require('./appinfo');
+const memoryHint = require('./memory');
+
+const running = new Map(); // versionId -> child process
+
+// 按 \n 切行：游戏 stdout 是流式的，直接 chunk.toString() 会把半行、半个中文汉字切断
+// 中文 Windows 上 JVM 控制台默认是 GBK，所以每行先按 UTF-8 严格解码，失败再退回 GBK
+const { TextDecoder } = require('util');
+const utf8Strict = new TextDecoder('utf-8', { fatal: true });
+let gbkDecoder = null;
+try {
+  gbkDecoder = new TextDecoder('gbk');
+} catch (_) {
+  gbkDecoder = null;
+}
+
+function decodeLine(buf) {
+  try {
+    return utf8Strict.decode(buf);
+  } catch (_) {
+    if (gbkDecoder) {
+      try {
+        return gbkDecoder.decode(buf);
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    return buf.toString('utf8');
+  }
+}
+
+function createLineReader(onLine) {
+  let rest = Buffer.alloc(0);
+  const emit = (buf) => {
+    const text = decodeLine(buf).replace(/\r$/, '');
+    if (text.trim()) onLine(text);
+  };
+  return {
+    push(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+      rest = rest.length ? Buffer.concat([rest, buf]) : buf;
+      let index = rest.indexOf(0x0a);
+      while (index >= 0) {
+        emit(rest.subarray(0, index));
+        rest = rest.subarray(index + 1);
+        index = rest.indexOf(0x0a);
+      }
+      // 单行超长（进度条刷屏）时及时吐出，避免内存一直涨
+      if (rest.length > 65536) {
+        emit(rest);
+        rest = Buffer.alloc(0);
+      }
+    },
+    flush() {
+      if (rest.length) emit(rest);
+      rest = Buffer.alloc(0);
+    },
+  };
+}
+
+// 引号感知分词：-Dfoo="a b" 这类带空格的自定义参数不会被切坏
+function splitArgs(input) {
+  const text = String(input == null ? '' : input);
+  const out = [];
+  let current = '';
+  let quote = '';
+  let started = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (quote) {
+      if (char === quote) quote = '';
+      else current += char;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+      started = true;
+    } else if (/\s/.test(char)) {
+      if (started || current) {
+        out.push(current);
+        current = '';
+        started = false;
+      }
+    } else {
+      current += char;
+    }
+  }
+  if (started || current) out.push(current);
+  return out;
+}
+
+// 内存参数校验：负数 / 超大 / min>max 都不能原样丢给 JVM
+function normalizeMemory(memory) {
+  const raw = memory || {};
+  const notes = [];
+  const parse = (value, fallback) => {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.round(num);
+  };
+  let min = parse(raw.min, 1024);
+  let max = parse(raw.max, 4096);
+  if (!Number.isFinite(Number(raw.min)) || Number(raw.min) <= 0) {
+    if (raw.min != null) notes.push(`最小内存设置无效（${raw.min}），已改为 1024 MB`);
+    min = 1024;
+  }
+  if (!Number.isFinite(Number(raw.max)) || Number(raw.max) <= 0) {
+    if (raw.max != null) notes.push(`最大内存设置无效（${raw.max}），已改为 4096 MB`);
+    max = 4096;
+  }
+  if (min < 128) {
+    notes.push(`最小内存 ${min} MB 太小，已提高到 128 MB`);
+    min = 128;
+  }
+  if (max < 256) {
+    notes.push(`最大内存 ${max} MB 太小，已提高到 256 MB`);
+    max = 256;
+  }
+  if (max > 65536) {
+    notes.push(`最大内存 ${max} MB 超过上限，已限制为 65536 MB`);
+    max = 65536;
+  }
+  if (min > max) {
+    notes.push(`最小内存 ${min} MB 大于最大内存 ${max} MB，已把 -Xms 调整为 ${max} MB`);
+    min = max;
+  }
+  return { min, max, notes };
+}
+
+// Windows 上被强杀时 Node 会给出无符号的 4294967295，还原成 -1 更接近真实退出码
+function normalizeExitCode(code, signal) {
+  if (code == null) return -1;
+  if ((code >>> 0) === 0xffffffff) return -1;
+  if (code > 0x7fffffff) return code - 0x100000000;
+  return code;
+}
+
+function offlineUuid(name) {
+  const hash = crypto.createHash('md5').update(`OfflinePlayer:${name}`, 'utf8').digest();
+  hash[6] = (hash[6] & 0x0f) | 0x30;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const hex = hash.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function detectJava() {
+  const found = [];
+  const push = (p) => {
+    if (p && fs.existsSync(p) && !found.includes(p)) found.push(p);
+  };
+  // 离线安装包自带的 Java 优先：对方机器上没装 Java 也能直接玩
+  push(require('./paths').bundledJava());
+  const javaHome = process.env.JAVA_HOME;
+  if (javaHome) push(path.join(javaHome, 'bin', 'java.exe'));
+  for (const dir of (process.env.PATH || '').split(';')) {
+    if (dir && /java|jdk|jre/i.test(dir)) push(path.join(dir.trim(), 'java.exe'));
+  }
+  push('C:\\Program Files\\Java\\jdk-21\\bin\\java.exe');
+  const roots = [
+    'C:\\Program Files\\Java',
+    'C:\\Program Files (x86)\\Java',
+    'C:\\Program Files\\Eclipse Adoptium',
+    'C:\\Program Files\\Eclipse Foundation',
+    'C:\\Program Files\\Microsoft\\jdk',
+    'C:\\Program Files\\Zulu',
+    'C:\\Program Files\\Amazon Corretto',
+    'C:\\Program Files\\BellSoft',
+    'C:\\Program Files\\Semeru',
+    'C:\\Program Files\\GraalVM',
+    'C:\\Program Files\\Common Files\\Oracle\\Java',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Eclipse Adoptium') : '',
+  ].filter(Boolean);
+  for (const root of roots) {
+    try {
+      for (const dir of fs.readdirSync(root)) {
+        push(path.join(root, dir, 'bin', 'java.exe'));
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return found;
+}
+
+function javaMajorVersion(javaPath) {
+  return new Promise((resolve) => {
+    execFile(javaPath, ['-version'], { windowsHide: true }, (err, stdout, stderr) => {
+      const text = `${stderr || ''}${stdout || ''}`;
+      const match = text.match(/version "(\d+)(?:\.(\d+))?/);
+      if (!match) return resolve(0);
+      const major = Number(match[1]);
+      resolve(major === 1 ? Number(match[2]) : major);
+    });
+  });
+}
+
+function extractNatives(lib, gameDir, targetDir) {
+  const natives = lib.natives;
+  if (!natives || !natives.windows) return [];
+  const classifier = natives.windows.replace('${arch}', process.arch.includes('x64') ? '64' : '32');
+  const name = `${lib.name}:${classifier}`;
+  const rel = libraryPath(gameDir, { name, downloads: lib.downloads });
+  if (!rel || !fs.existsSync(rel.abs)) return [];
+  const written = [];
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    const zip = new AdmZip(rel.abs);
+    for (const entry of zip.getEntries()) {
+      if (entry.isDirectory) continue;
+      if (entry.entryName.startsWith('META-INF')) continue;
+      const out = path.join(targetDir, path.basename(entry.entryName));
+      fs.writeFileSync(out, entry.getData());
+      written.push(out);
+    }
+  } catch (err) {
+    console.warn('解压 natives 失败', lib.name, err.message);
+  }
+  return written;
+}
+
+function buildLaunch(gameDir, versionId, options = {}) {
+  const { info, json, dir } = resolveVersion(gameDir, versionId);
+  const settings = options.settings || {};
+  const account = options.account || { name: 'Steve', uuid: '' };
+  const features = { is_demo_user: false, has_custom_resolution: Boolean(settings.window), has_quick_plays_support: false };
+  const classpathEntries = [];
+  const classpathNames = new Set();
+  const missing = [];
+  const nativesDir = path.join(dir, `${versionId}-natives`);
+
+  const pushClasspath = (abs) => {
+    if (!abs || !fs.existsSync(abs)) return false;
+    // Forge/NeoForge 的 UnionFileSystem 按文件名建索引，classpath 内同名 jar 会直接崩溃
+    const key = path.basename(abs).toLowerCase();
+    if (classpathNames.has(key)) return true;
+    classpathNames.add(key);
+    classpathEntries.push(abs);
+    return true;
+  };
+
+  for (const lib of json.libraries || []) {
+    if (!ruleAllowed(lib.rules, features)) continue;
+    if (lib.natives) {
+      if (!options.skipNatives) extractNatives(lib, gameDir, nativesDir);
+      continue;
+    }
+    const rel = libraryPath(gameDir, lib);
+    if (!rel) continue;
+    if (!fs.existsSync(rel.abs)) {
+      missing.push(rel.rel);
+      continue;
+    }
+    pushClasspath(rel.abs);
+  }
+
+  // 加载器安装器产出的客户端 jar 可能叫 neoforge-xxx-client.jar / forge-xxx-client.jar
+  const jarGuess = path.join(dir, `${versionId}.jar`);
+  const clientCandidates = [];
+  if (fs.existsSync(jarGuess)) clientCandidates.push(jarGuess);
+  try {
+    const jars = fs
+      .readdirSync(dir)
+      .filter((name) => /\.jar$/i.test(name))
+      .map((name) => path.join(dir, name))
+      .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+    for (const jar of jars) if (!clientCandidates.includes(jar)) clientCandidates.push(jar);
+  } catch (_) {
+    /* ignore */
+  }
+  if (info.inheritsFrom) {
+    const inherited = path.join(gameDir, 'versions', info.inheritsFrom, `${info.inheritsFrom}.jar`);
+    if (!clientCandidates.includes(inherited)) clientCandidates.push(inherited);
+  }
+  const clientJar = clientCandidates.find((jar) => fs.existsSync(jar)) || '';
+  if (clientJar) pushClasspath(clientJar);
+  else missing.push(`${versionId}.jar`);
+
+  const assetIndex = (json.assetIndex && json.assetIndex.id) || json.assets || 'legacy';
+  // 整合包实例使用版本隔离：模组/存档/配置都放在版本目录里，避免污染其他版本
+  const gameRoot = gameContent.isIsolated(gameDir, versionId) ? dir : gameDir;
+  const javaRequired = info.javaRequired || (json.javaVersion && json.javaVersion.majorVersion) || 21;
+  const replacements = {
+    auth_player_name: account.name,
+    version_name: versionId,
+    game_directory: gameRoot,
+    assets_root: path.join(gameDir, 'assets'),
+    game_assets: path.join(gameDir, 'assets', 'virtual', 'legacy'),
+    assets_index_name: assetIndex,
+    auth_uuid: account.uuid || offlineUuid(account.name),
+    auth_access_token: account.accessToken || '0',
+    auth_session: account.accessToken ? `token:${account.accessToken}:${account.uuid || offlineUuid(account.name)}` : '-',
+    auth_xuid: account.xuid || '',
+    clientid: '',
+    user_type: account.type === 'msa' ? 'msa' : 'legacy',
+    version_type: json.type || 'release',
+    user_properties: '{}',
+    natives_directory: nativesDir,
+    launcher_name: 'SSCL',
+    launcher_version: require('./appinfo').VERSION,
+    classpath: classpathEntries.join(';'),
+    classpath_separator: ';',
+    library_directory: path.join(gameDir, 'libraries'),
+    resolution_width: String((settings.window && settings.window.width) || 1280),
+    resolution_height: String((settings.window && settings.window.height) || 800),
+    primary_jar: clientJar,
+  };
+
+  const substitute = (arg) => String(arg).replace(/\$\{([^}]+)\}/g, (raw, key) =>
+    Object.prototype.hasOwnProperty.call(replacements, key) ? String(replacements[key]) : raw);
+
+  let gameArgs = [];
+  let jvmArgs = [];
+  if (json.arguments && Array.isArray(json.arguments.game)) {
+    const rawGame = json.arguments.game || [];
+    for (const arg of rawGame) {
+      if (typeof arg === 'string') gameArgs.push(substitute(arg));
+      else if (arg && ruleAllowed(arg.rules, features)) {
+        const values = Array.isArray(arg.value) ? arg.value : [arg.value];
+        values.forEach((v) => v != null && gameArgs.push(substitute(v)));
+      }
+    }
+    const rawJvm = json.arguments.jvm || [];
+    for (const arg of rawJvm) {
+      if (typeof arg === 'string') jvmArgs.push(substitute(arg));
+      else if (arg && ruleAllowed(arg.rules, features)) {
+        const values = Array.isArray(arg.value) ? arg.value : [arg.value];
+        values.forEach((v) => v != null && jvmArgs.push(substitute(v)));
+      }
+    }
+  }
+  if (!gameArgs.length && json.minecraftArguments) {
+    gameArgs = json.minecraftArguments.split(' ').map(substitute);
+    jvmArgs = [`-Djava.library.path=${nativesDir}`, '-cp', replacements.classpath];
+  }
+  if (!jvmArgs.some((a) => a === '-cp' || a === '-classpath')) {
+    jvmArgs.push('-Djava.library.path=' + nativesDir);
+    jvmArgs.push('-cp', replacements.classpath);
+  }
+
+  const memorySource = settings.memoryAuto ? memoryHint.recommend() : settings.memory;
+  const memoryInfo = normalizeMemory(memorySource);
+  if (settings.memoryAuto) {
+    const total = (os.totalmem() / 1024 / 1024 / 1024).toFixed(1);
+    memoryInfo.notes.unshift(`已启用自动内存分配：${memoryInfo.min}–${memoryInfo.max} MB（物理内存 ${total} GB）`);
+  }
+  const memory = { min: memoryInfo.min, max: memoryInfo.max };
+  const extraJvm = splitArgs(settings.jvmArgs);
+  const memoryArgs = [`-Xms${memory.min}M`, `-Xmx${memory.max}M`];
+  // 版本 JSON 里通常已经带了 launcher 标识，这里只补缺失的部分，避免重复参数
+  if (!jvmArgs.some((a) => String(a).startsWith('-Dminecraft.launcher.brand'))) {
+    memoryArgs.push('-Dminecraft.launcher.brand=SSCL');
+  }
+  if (!jvmArgs.some((a) => String(a).startsWith('-Dminecraft.launcher.version'))) {
+    memoryArgs.push(`-Dminecraft.launcher.version=${appinfo.VERSION}`);
+  }
+  const fullArgs = [...memoryArgs, ...jvmArgs, ...extraJvm, json.mainClass || info.mainClass, ...gameArgs];
+  const extraGame = splitArgs(settings.gameArgs);
+  fullArgs.push(...extraGame);
+
+  // 这个版本实际会加载的模组目录与数量（用于界面"正在加载 3 个模组"这类进度）
+  const modsDir = path.join(gameRoot, 'mods');
+  let modCount = 0;
+  try {
+    modCount = fs.readdirSync(modsDir).filter((name) => /\.jar$/i.test(name)).length;
+  } catch (_) {
+    /* 没有 mods 目录就是 0 个 */
+  }
+
+  return {
+    info,
+    json,
+    dir,
+    args: fullArgs,
+    missing,
+    clientJar,
+    nativesDir,
+    gameRoot,
+    modsDir,
+    modCount,
+    isolated: gameRoot !== gameDir,
+    javaRequired,
+    classpath: classpathEntries,
+    memory,
+    memoryNotes: memoryInfo.notes,
+    extraJvm,
+    extraGame,
+  };
+}
+
+// 选出满足最低版本要求的 Java：优先用户指定，其次版本刚好够用的（避免误用低版本）
+async function pickJava(requiredMajor, preferred) {
+  const required = Number(requiredMajor) || 8;
+  const list = detectJava();
+  const ordered = [];
+  if (preferred && fs.existsSync(preferred) && !ordered.includes(preferred)) ordered.push(preferred);
+  for (const item of list) if (!ordered.includes(item)) ordered.push(item);
+  const evaluated = [];
+  for (const candidate of ordered) {
+    const major = await javaMajorVersion(candidate);
+    if (!major) continue;
+    evaluated.push({ path: candidate, major });
+  }
+  // 同主版本时优先真正的 JDK 目录，而不是 PATH 里的 javapath 软链
+  const rank = (candidate) => {
+    if (preferred && path.resolve(preferred) === path.resolve(candidate)) return 0;
+    if (/javapath/i.test(candidate)) return 2;
+    return 1;
+  };
+  const suitable = evaluated
+    .filter((item) => item.major >= required)
+    .sort((a, b) => a.major - b.major || rank(a.path) - rank(b.path));
+  const best = suitable[0] || null;
+  const fallback = evaluated.slice().sort((a, b) => b.major - a.major)[0] || null;
+  return { java: best, fallback, required };
+}
+
+async function launch(gameDir, versionId, { settings, account, onLog, onExit, onStage, javaPath }) {
+  const built = buildLaunch(gameDir, versionId, { settings, account });
+  const stage = (id, text, detail) => onStage && onStage({ stage: id, text, detail: detail || '' });
+  const required = built.javaRequired;
+  const preferred = javaPath || (settings && settings.javaPath) || '';
+  stage('check', '正在检查版本文件与 Java 环境', built.missing.length ? `缺 ${built.missing.length} 个依赖文件` : '依赖文件完整');
+  const picked = await pickJava(required, preferred);
+  if (!picked.java) {
+    const found = picked.fallback ? `（检测到 Java ${picked.fallback.major}：${picked.fallback.path}）` : '';
+    throw new Error(`没有可用的 Java ${required} 运行环境${found}，请到设置里指定对应版本的 java.exe`);
+  }
+  const java = picked.java.path;
+  stage('java', `Java ${picked.java.major} 已就绪`, java);
+  stage('mods', `正在加载 ${built.modCount} 个模组`, `${built.modsDir} · 内存 ${built.memory.min}–${built.memory.max} MB`);
+  if (onLog) {
+    onLog({ stream: 'launcher', line: `[SSCL] 目标 Java 版本: ${required}，实际使用: Java ${picked.java.major} (${java})` });
+    if (preferred && path.resolve(preferred) !== path.resolve(java)) {
+      onLog({ stream: 'launcher', line: `[SSCL] 设置里的 Java 不满足要求，已自动切换` });
+    }
+  }
+  if (built.missing.length && onLog) {
+    onLog({ stream: 'launcher', line: `[SSCL] 缺少 ${built.missing.length} 个依赖文件，启动可能失败（可在版本详情里一键补全）` });
+    onLog({ stream: 'launcher', line: `[SSCL] 缺失清单: ${built.missing.slice(0, 10).join(', ')}${built.missing.length > 10 ? ' …' : ''}` });
+  }
+  if (onLog && built.memoryNotes && built.memoryNotes.length) {
+    built.memoryNotes.forEach((note) => onLog({ stream: 'launcher', line: `[SSCL] ${note}` }));
+  }
+  // 工作目录用真正生效的游戏目录：非隔离版本 = .minecraft，隔离实例 = versions/<id>
+  // 这样游戏自己的 logs/latest.log、crash-reports 才会落在玩家预期的位置
+  const cwd = built.gameRoot;
+  if (onLog) onLog({ stream: 'launcher', line: `[SSCL] 工作目录: ${cwd}` });
+  stage('spawn', '正在启动游戏进程', `${path.basename(java)} · 内存 ${built.memory.max} MB`);
+  const child = spawn(java, built.args, { cwd, windowsHide: false, stdio: ['ignore', 'pipe', 'pipe'] });
+  running.set(versionId, { child, pid: child.pid, startedAt: Date.now(), logFile: '' });
+  const stdoutLines = createLineReader((line) => onLog && onLog({ stream: 'stdout', line }));
+  const stderrLines = createLineReader((line) => onLog && onLog({ stream: 'stderr', line }));
+  child.stdout.on('data', (chunk) => stdoutLines.push(chunk));
+  child.stderr.on('data', (chunk) => stderrLines.push(chunk));
+  child.on('exit', (code, signal) => {
+    stdoutLines.flush();
+    stderrLines.flush();
+    running.delete(versionId);
+    const normalized = normalizeExitCode(code, signal);
+    if (onLog) {
+      onLog({
+        stream: 'launcher',
+        line: `[SSCL] 游戏进程退出：退出码 ${normalized}${code !== normalized ? `（原始 ${code}）` : ''}${signal ? ` / 信号 ${signal}` : ''}`,
+      });
+    }
+    if (onExit) onExit(normalized, { raw: code, signal });
+  });
+  child.on('error', (err) => {
+    running.delete(versionId);
+    if (onLog) onLog({ stream: 'error', line: `[SSCL] 启动失败: ${err.message}` });
+  });
+  return {
+    pid: child.pid,
+    java,
+    args: built.args,
+    missing: built.missing,
+    gameRoot: cwd,
+    modsDir: built.modsDir,
+    modCount: built.modCount,
+    memory: built.memory,
+    isolated: built.isolated,
+    javaRequired: required,
+  };
+}
+
+// 进程是否还活着：强退/被任务管理器结束后立刻能发现，界面不会一直显示"运行中"
+function isAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+function status() {
+  const list = [];
+  for (const [id, entry] of running) {
+    if (!isAlive(entry.pid)) {
+      running.delete(id);
+      continue;
+    }
+    list.push({ id, pid: entry.pid, startedAt: entry.startedAt });
+  }
+  return list;
+}
+
+function stop(versionId) {
+  const entry = running.get(versionId);
+  if (!entry) return false;
+  const child = entry.child || entry;
+  if (process.platform === 'win32' && entry.pid) {
+    // Java 是子进程，直接 kill 只会结束一层，用 taskkill /T 结束整棵进程树
+    try {
+      require('child_process').execFileSync('taskkill', ['/PID', String(entry.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } catch (_) {
+      /* 进程可能已经退出 */
+    }
+  } else {
+    try {
+      child.kill();
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  running.delete(versionId);
+  return true;
+}
+
+function runningIds() {
+  return status().map((item) => item.id);
+}
+
+module.exports = {
+  launch,
+  buildLaunch,
+  stop,
+  status,
+  runningIds,
+  isAlive,
+  detectJava,
+  javaMajorVersion,
+  offlineUuid,
+  pickJava,
+  splitArgs,
+  normalizeMemory,
+  normalizeExitCode,
+  createLineReader,
+};

@@ -1,0 +1,1453 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const AdmZip = require('adm-zip');
+
+const { getStore, detectGameDir, resolveGameRoot } = require('./core/store');
+const paths = require('./core/paths');
+const versionsApi = require('./core/versions');
+const launcher = require('./core/launcher');
+const content = require('./core/content');
+const download = require('./core/download');
+const loaders = require('./core/loaders');
+const linkup = require('./core/linkup');
+const directnet = require('./core/directnet');
+const relay = require('./core/relay');
+const contenthub = require('./core/contenthub');
+const auth = require('./core/auth');
+const skinshop = require('./core/skinshop');
+const updateApi = require('./core/update');
+const memoryHint = require('./core/memory');
+const appinfo = require('./core/appinfo');
+
+const isDev = process.argv.includes('--dev');
+const APP_ICON = path.join(__dirname, 'assets', 'icon.ico');
+let mainWindow = null;
+let splashWindow = null;
+
+// 运行数据（配置/皮肤/日志/临时文件/联机工具）全部放到 D 盘，避免写入 C 盘用户目录
+const DATA_ROOT = paths.dataRoot();
+const TEMP_ROOT = path.join(DATA_ROOT, 'tmp');
+try {
+  fs.mkdirSync(TEMP_ROOT, { recursive: true });
+  app.setPath('userData', DATA_ROOT);
+  app.setPath('sessionData', DATA_ROOT);
+  app.setPath('temp', TEMP_ROOT);
+  process.env.TEMP = TEMP_ROOT;
+  process.env.TMP = TEMP_ROOT;
+} catch (err) {
+  console.error(`无法使用数据目录 ${DATA_ROOT}，回退到系统默认目录`, err);
+}
+
+const gotLock = app.requestSingleInstanceLock();
+let pendingDeepLink = '';
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', (event, argv) => {
+    const link = (argv || []).find((item) => /^sscl:/i.test(item));
+    if (link) handleDeepLink(link);
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+  pendingDeepLink = (process.argv || []).find((item) => /^sscl:/i.test(item)) || '';
+}
+
+// 邀请链接：sscl://join?code=XXXXXX（好友点链接直接进启动器并预填房间码）
+function handleDeepLink(url) {
+  let code = '';
+  try {
+    const parsed = new URL(url);
+    code = parsed.searchParams.get('code') || parsed.pathname.replace(/^\/+/, '').split('/').pop() || '';
+  } catch (_) {
+    code = String(url || '').replace(/^sscl:\/\//i, '').split(/[/?]/).pop() || '';
+  }
+  code = String(code).toUpperCase().replace(/[^0-9A-Z]/g, '');
+  if (!code) return;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    revealMain();
+    sendEvent({ type: 'deeplink-join', code });
+  } else {
+    pendingDeepLink = `sscl://join?code=${code}`;
+  }
+}
+
+function sendEvent(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:event', payload);
+}
+linkup.setEmitter(sendEvent);
+directnet.setEmitter(sendEvent);
+relay.setEmitter(sendEvent);
+
+function createSplash() {
+  splashWindow = new BrowserWindow({
+    width: 620,
+    height: 368,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    show: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    center: true,
+    hasShadow: true,
+    icon: APP_ICON,
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true },
+  });
+  splashWindow.loadFile(path.join(__dirname, 'renderer', 'splash.html'), {
+    query: { ver: app.getVersion() },
+  });
+  splashWindow.once('ready-to-show', () => splashWindow.show());
+}
+
+function createMainWindow() {
+  const { screen } = require('electron');
+  const area = screen.getPrimaryDisplay().workAreaSize;
+  const width = Math.min(1280, Math.max(900, area.width - 20));
+  const height = Math.min(800, Math.max(560, area.height - 20));
+  mainWindow = new BrowserWindow({
+    width,
+    height,
+    minWidth: 900,
+    minHeight: 560,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    show: false,
+    hasShadow: true,
+    roundedCorners: true,
+    title: 'SSCL',
+    center: true,
+    icon: APP_ICON,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: false,
+    },
+  });
+
+  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  mainWindow.once('ready-to-show', () => {
+    if (!splashWindow) revealMain();
+    if (isDev) mainWindow.webContents.openDevTools({ mode: 'detach' });
+  });
+
+  // 启动动画最长停留 5 秒，防止异常时窗口不显示
+  setTimeout(revealMain, 5000);
+
+  mainWindow.on('maximize', () => sendEvent({ type: 'window-state', maximized: true }));
+  mainWindow.on('unmaximize', () => sendEvent({ type: 'window-state', maximized: false }));
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+function revealMain() {
+  if (splashWindow && !splashWindow.isDestroyed()) {
+    splashWindow.destroy();
+    splashWindow = null;
+  }
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    mainWindow.center();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+}
+
+app.whenReady().then(() => {
+  if (process.platform === 'win32') app.setAppUserModelId('com.sscl.launcher');
+  // 注册 sscl:// 协议，邀请链接才能唤起启动器（安装版由安装器写注册表，这里兜底）
+  try {
+    if (process.defaultApp && process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient('sscl', process.execPath, [path.resolve(process.argv[1])]);
+    } else {
+      app.setAsDefaultProtocolClient('sscl');
+    }
+  } catch (err) {
+    console.warn('注册 sscl 协议失败', err.message);
+  }
+  if (getStore().get('splash') === false) createMainWindow();
+  else {
+    createSplash();
+    createMainWindow();
+  }
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
+  });
+  relay.setConfig(getStore().get('linkup.relay') || {});
+  download.setConfig(getStore().get('download') || {});
+  try {
+    const migrated = content.migrateIsolation(gameDir());
+    if (migrated.length) console.log(`已标记版本隔离: ${migrated.join(', ')}`);
+  } catch (err) {
+    console.warn('版本隔离标记迁移失败', err.message);
+  }
+  setTimeout(autoLoginOnStart, 1500);
+  // 启动时就带着邀请链接（双击 sscl:// 链接冷启动）时，等界面加载完再派发
+  if (pendingDeepLink) {
+    const link = pendingDeepLink;
+    pendingDeepLink = '';
+    const flush = () => setTimeout(() => handleDeepLink(link), 1200);
+    if (mainWindow) mainWindow.webContents.once('did-finish-load', flush);
+  }
+});
+
+app.on('window-all-closed', () => {
+  linkup.dispose();
+  directnet.dispose();
+  relay.dispose();
+  if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', () => {
+  linkup.dispose();
+  directnet.dispose();
+  relay.dispose();
+  // 未勾选"记住账号"时退出即清空令牌
+  if (getStore().get('auth.remember') === false) clearSession();
+});
+
+/* ------------------------------- helpers ------------------------------- */
+
+function gameDir() {
+  const store = getStore();
+  // 容忍"选了 .minecraft 上一级"的情况，自动落到真正有 versions 的那一层
+  const dir = resolveGameRoot(store.get('gameDir') || detectGameDir());
+  if (!fs.existsSync(dir)) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return dir;
+}
+
+function ok(data) {
+  return { ok: true, data };
+}
+function fail(err) {
+  return { ok: false, error: err && err.message ? err.message : String(err) };
+}
+
+function wrap(fn) {
+  return async (event, payload) => {
+    try {
+      return ok(await fn(payload || {}));
+    } catch (err) {
+      console.error('IPC 出错', err);
+      return fail(err);
+    }
+  };
+}
+
+function skinDir() {
+  const dir = path.join(gameDir(), 'skins');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function logsDir() {
+  const dir = path.join(gameDir(), 'logs');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+// 当前生效的模组目录（隔离实例走 versions/<id>/mods），联机时用于比对模组清单
+function modsDirFor(versionId) {
+  const id = versionId || getStore().get('lastVersionId') || '';
+  try {
+    if (id && content.isIsolated(gameDir(), id)) {
+      return path.join(gameDir(), 'versions', id, 'mods');
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return path.join(gameDir(), 'mods');
+}
+
+// 只数 jar 数量，不解析内容，用于"我看到了 N 个模组"这类即时确认
+function countJars(dir) {
+  try {
+    return fs.readdirSync(dir).filter((name) => /\.jar$/i.test(name) && !/\.jar\.disabled$/i.test(name)).length;
+  } catch (_) {
+    return 0;
+  }
+}
+
+let lastLogFile = '';
+let loaderTask = null;
+const missingCache = new Map();
+// 玩家自己点了"停止游戏"：退出时不该弹崩溃提示
+const intentionalStops = new Set();
+
+// 游戏崩溃时会在实例目录（或 .minecraft）下写 crash-reports，退出时顺手找出来
+function latestCrashReport(rootDir, since) {
+  const dir = path.join(rootDir, 'crash-reports');
+  try {
+    const files = fs
+      .readdirSync(dir)
+      .filter((name) => name.toLowerCase().endsWith('.txt'))
+      .map((name) => {
+        const full = path.join(dir, name);
+        const stats = fs.statSync(full);
+        return { path: full, name, time: stats.mtimeMs };
+      })
+      .filter((item) => !since || item.time >= since - 5000)
+      .sort((a, b) => b.time - a.time);
+    if (!files.length) return null;
+    const latest = files[0];
+    let headline = '';
+    try {
+      const text = fs.readFileSync(latest.path, 'utf8').split(/\r?\n/).slice(0, 12);
+      headline = text.find((line) => line.startsWith('Description:')) || text.find((line) => line.trim()) || '';
+      headline = headline.replace(/^Description:\s*/, '').slice(0, 160);
+    } catch (_) {
+      /* ignore */
+    }
+    return { ...latest, headline };
+  } catch (_) {
+    return null;
+  }
+}
+
+// 离线安装包在 .minecraft 里放一个说明文件，告诉启动器自带的是哪个实例/哪个 MC 版本
+function readBundle() {
+  try {
+    const file = path.join(gameDir(), '.sscl-bundle.json');
+    const text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    const data = JSON.parse(text);
+    if (!data || !data.versionId) return null;
+    return data;
+  } catch (_) {
+    return null;
+  }
+}
+
+// 资源文件（assets）是否齐全：没索引直接算缺失；有索引就按 hash 抽查 objects
+function assetStatus(dir, mcVersion) {
+  try {
+    const jsonPath = path.join(dir, 'versions', mcVersion, `${mcVersion}.json`);
+    const json = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+    const indexId = (json.assetIndex && json.assetIndex.id) || json.assets || '';
+    const indexFile = path.join(dir, 'assets', 'indexes', `${indexId}.json`);
+    if (!indexId || !fs.existsSync(indexFile)) return { total: 0, missing: -1, indexId };
+    const index = JSON.parse(fs.readFileSync(indexFile, 'utf8'));
+    const objects = Object.values(index.objects || {});
+    let missing = 0;
+    for (const obj of objects) {
+      const sub = obj.hash.slice(0, 2);
+      if (!fs.existsSync(path.join(dir, 'assets', 'objects', sub, obj.hash))) missing += 1;
+    }
+    return { total: objects.length, missing, indexId };
+  } catch (_) {
+    return { total: 0, missing: -1, indexId: '' };
+  }
+}
+
+// 盯住游戏自己的 latest.log：出现材质图集/声音引擎初始化，就大致说明已经进到主界面
+// 这样黑屏期间玩家看到的是"正在加载 → 已进入游戏"，而不是一直干等
+function watchGameReady(rootDir, versionId) {
+  const file = path.join(rootDir, 'logs', 'latest.log');
+  const deadline = Date.now() + 180000;
+  let base = -1;
+  let finished = false;
+  const stop = () => {
+    if (finished) return;
+    finished = true;
+    clearInterval(timer);
+  };
+  const timer = setInterval(() => {
+    if (finished) return;
+    if (Date.now() > deadline || !launcher.runningIds().includes(versionId)) {
+      stop();
+      return;
+    }
+    let buf = null;
+    try {
+      buf = fs.readFileSync(file);
+    } catch (_) {
+      return; // 游戏还没开始写日志
+    }
+    if (base < 0 || buf.length < base) base = 0;
+    const tail = buf.subarray(base).toString('utf8');
+    base = buf.length;
+    if (/Sound engine started|Created: \d+x\d+ .*atlas|Backend library: LWJGL/i.test(tail)) {
+      stop();
+      sendEvent({ type: 'launch-ready', versionId });
+    }
+  }, 1200);
+  return stop;
+}
+
+function listSkins() {  const dirs = [skinDir(), path.join(app.getPath('userData'), 'skins')];
+  const seen = new Set();
+  const list = [];
+  for (const dir of dirs) {
+    try {
+      for (const file of fs.readdirSync(dir)) {
+        if (!/\.png$/i.test(file)) continue;
+        const full = path.join(dir, file);
+        if (seen.has(full)) continue;
+        seen.add(full);
+        const stats = fs.statSync(full);
+        list.push({ name: file.replace(/\.png$/i, ''), path: full, size: stats.size, mtime: stats.mtimeMs });
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  return list.sort((a, b) => b.mtime - a.mtime);
+}
+
+/* ------------------------------ 账户 / 登录 ------------------------------ */
+
+function accountInfo() {
+  const store = getStore();
+  const account = store.get('account') || {};
+  const tokens = store.get('auth') || {};
+  return {
+    name: account.name || 'Steve',
+    uuid: account.uuid || '',
+    type: account.type === 'msa' ? 'msa' : 'offline',
+    skin: account.skin || '',
+    skinUrl: String(account.skinUrl || '').replace(/^http:\/\//i, 'https://'),
+    skinVariant: account.skinVariant || 'classic',
+    expiresAt: tokens.expiresAt || 0,
+    xuid: tokens.xuid || '',
+    remember: tokens.remember !== false,
+  };
+}
+
+function saveLogin(result) {
+  getStore().patch({
+    auth: {
+      kind: 'msa',
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
+      expiresAt: result.expiresAt || 0,
+      xuid: result.xuid || '',
+    },
+    account: {
+      name: result.name,
+      uuid: result.uuid,
+      type: 'msa',
+      skinUrl: result.skinUrl || '',
+      skinVariant: result.skinVariant || 'classic',
+    },
+  });
+  sendEvent({ type: 'account-changed' });
+}
+
+// 返回可用的正版 token，必要时用 refresh_token 续期
+async function ensureMinecraftToken() {
+  const store = getStore();
+  const tokens = store.get('auth') || {};
+  if (tokens.kind !== 'msa' || !tokens.refreshToken) {
+    throw new Error('正版登录信息已丢失，请重新登录微软账号');
+  }
+  if (tokens.accessToken && tokens.expiresAt - Date.now() > 5 * 60 * 1000) return tokens;
+  const fresh = await auth.refreshLogin(tokens.refreshToken);
+  saveLogin(fresh);
+  return getStore().get('auth');
+}
+
+// 清空登录态（退出登录 / 不记住账号时使用）
+function clearSession() {
+  getStore().patch({
+    auth: { kind: 'offline', accessToken: '', refreshToken: '', expiresAt: 0, xuid: '' },
+    account: { type: 'offline', uuid: '', skinUrl: '' },
+  });
+  sendEvent({ type: 'account-changed' });
+}
+
+// 启动时用 refresh_token 静默续期，实现"授权一次，之后自动登录"
+async function autoLoginOnStart() {
+  const account = getStore().get('account') || {};
+  const tokens = getStore().get('auth') || {};
+  if (account.type !== 'msa' || tokens.kind !== 'msa' || !tokens.refreshToken) return;
+  if (tokens.remember === false) {
+    clearSession();
+    return;
+  }
+  try {
+    if (tokens.accessToken && tokens.expiresAt - Date.now() > 5 * 60 * 1000) {
+      // token 还有效，只刷新一次档案以同步皮肤
+      const profile = await auth.fetchProfile(tokens.accessToken);
+      const skin = auth.pickSkin(profile);
+      getStore().patch({
+        account: { ...getStore().get('account'), name: profile.name, skinUrl: skin.url, skinVariant: skin.variant },
+      });
+      sendEvent({ type: 'account-changed' });
+      sendEvent({ type: 'auth:auto', name: profile.name, refreshed: false });
+      return;
+    }
+    const fresh = await auth.refreshLogin(tokens.refreshToken);
+    saveLogin(fresh);
+    sendEvent({ type: 'auth:auto', name: fresh.name, refreshed: true });
+  } catch (err) {
+    console.error('自动登录失败', err.message);
+    getStore().pushNotification({ title: '自动登录失败', body: `${err.message}，请重新登录微软账号`, kind: 'warn' });
+    sendEvent({ type: 'notifications-changed' });
+  }
+}
+
+
+
+/* -------------------------------- IPC ---------------------------------- */
+
+const handlers = {
+  'app:info': wrap(() => {
+    const store = getStore();
+    return {
+      version: app.getVersion(),
+      gameDir: gameDir(),
+      userData: app.getPath('userData'),
+      platform: `${process.platform} ${os.arch()}`,
+      hostname: os.hostname(),
+      totalMem: Math.round(os.totalmem() / 1024 / 1024),
+      store: store.data,
+      running: launcher.runningIds(),
+      ips: linkup.localIPv4List(),
+    };
+  }),
+  'app:minimize': wrap(() => {
+    if (mainWindow) mainWindow.minimize();
+    return true;
+  }),
+  'app:toggle-maximize': wrap(() => {
+    if (!mainWindow) return false;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+    return mainWindow.isMaximized();
+  }),
+  'app:close': wrap(() => {
+    if (mainWindow) mainWindow.close();
+    return true;
+  }),
+  'app:open-external': wrap(({ url }) => shell.openExternal(url)),
+  'app:open-path': wrap(({ target }) => shell.openPath(target)),
+  'app:reveal': wrap(({ target }) => shell.showItemInFolder(target)),
+
+  'settings:get': wrap(() => ({ ...getStore().data, version: app.getVersion() })),
+  'settings:patch': wrap((patch) => getStore().patch(patch)),
+  'settings:choose-dir': wrap(async () => {
+    const res = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'] });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    return { canceled: false, path: res.filePaths[0] };
+  }),
+  'settings:choose-file': wrap(async ({ filters, title } = {}) => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      filters: filters || [{ name: '可执行文件', extensions: ['exe'] }],
+      title,
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    return { canceled: false, path: res.filePaths[0] };
+  }),
+  'settings:detect-game-dir': wrap(() => ({ detected: detectGameDir(), current: gameDir() })),
+
+  /* --------------------- 离线安装包首次启动向导 --------------------- */
+  'setup:status': wrap(() => {
+    const bundle = readBundle();
+    const settings = getStore().data;
+    const dir = gameDir();
+    const versionId = (bundle && bundle.versionId) || '';
+    const mcVersion = (bundle && bundle.mcVersion) || '';
+    let missingLibs = 0;
+    if (versionId) {
+      try {
+        const built = launcher.buildLaunch(dir, versionId, { settings, account: {}, skipNatives: true });
+        missingLibs = built.missing.length;
+      } catch (_) {
+        missingLibs = -1;
+      }
+    }
+    const assets = mcVersion ? assetStatus(dir, mcVersion) : { total: 0, missing: -1 };
+    return {
+      needed: Boolean(bundle) && settings.setupDone !== true,
+      bundle: bundle ? { versionId, mcVersion } : null,
+      gameDir: dir,
+      missingLibs,
+      assetsTotal: assets.total,
+      assetsMissing: assets.missing,
+      javaReady: launcher.detectJava().length > 0,
+      nickname: (settings.account && settings.account.name) || 'Steve',
+      versionCount: versionsApi.scanVersions(dir).length,
+    };
+  }),
+  'setup:run': wrap(async () => {
+    const bundle = readBundle();
+    if (!bundle) throw new Error('这个安装目录里没有自带整合包，跳过首次安装');
+    const dir = gameDir();
+    const push = (payload) => sendEvent({ type: 'setup-progress', ...payload });
+    let failed = 0;
+    push({ phase: 'libs', label: '正在检查游戏依赖库（Java 运行所需）', done: 0, total: 0 });
+    const libs = await download.repairVersion(dir, bundle.versionId, {
+      onProgress: (p) => push({ phase: 'libs', ...p }),
+      onLog: (line) => push({ phase: 'libs', log: line }),
+    });
+    failed += libs.failed || 0;
+    push({ phase: 'assets', label: '正在下载游戏资源（材质、音效、语言）', done: 0, total: 0 });
+    const assets = await download.installVersion(dir, bundle.mcVersion, {
+      includeAssets: true,
+      onProgress: (p) => push({ phase: 'assets', ...p }),
+      onLog: (line) => push({ phase: 'assets', log: line }),
+    });
+    failed += assets.failed || 0;
+    missingCache.clear();
+    const status = assetStatus(dir, bundle.mcVersion);
+    return { failed, assetsMissing: status.missing, assetsTotal: status.total };
+  }),
+  'setup:retry': wrap(async () => {
+    const bundle = readBundle();
+    if (!bundle) throw new Error('没有可重试的安装任务');
+    const push = (payload) => sendEvent({ type: 'setup-progress', ...payload });
+    push({ phase: 'libs', label: '正在重试失败的依赖文件', done: 0, total: 0 });
+    const libs = await download.retryFailed(bundle.versionId, {
+      onProgress: (p) => push({ phase: 'libs', ...p }),
+      onLog: (line) => push({ phase: 'libs', log: line }),
+    });
+    push({ phase: 'assets', label: '正在重试失败的资源文件', done: 0, total: 0 });
+    const assets = await download.retryFailed(bundle.mcVersion, {
+      onProgress: (p) => push({ phase: 'assets', ...p }),
+      onLog: (line) => push({ phase: 'assets', log: line }),
+    });
+    missingCache.clear();
+    const status = assetStatus(gameDir(), bundle.mcVersion);
+    return { failed: (libs.failed || 0) + (assets.failed || 0), assetsMissing: status.missing, assetsTotal: status.total };
+  }),
+  'setup:finish': wrap(({ nickname }) => {
+    const name = String(nickname || '').trim() || 'Steve';
+    getStore().patch({
+      setupDone: true,
+      account: {
+        ...getStore().get('account'),
+        name,
+        uuid: '',
+        type: 'offline',
+        skinUrl: '',
+        skinVariant: 'classic',
+      },
+      auth: { kind: 'offline', accessToken: '', refreshToken: '', expiresAt: 0, xuid: '', remember: true },
+    });
+    getStore().pushNotification({ title: '安装完成', body: `已用离线昵称 ${name} 准备好，可以开始游戏了`, kind: 'success' });
+    sendEvent({ type: 'notifications-changed' });
+    return { nickname: name };
+  }),
+
+
+  // 玩家把整合包放在启动器旁边却看不到时的兜底提示：告诉他探测到了哪个目录、有几个版本
+  'game:dir-hint': wrap(() => {
+    const current = gameDir();
+    const detected = resolveGameRoot(detectGameDir());
+    const count = (dir) => {
+      try {
+        return fs.readdirSync(path.join(dir, 'versions'), { withFileTypes: true }).filter((e) => e.isDirectory()).length;
+      } catch (_) {
+        return 0;
+      }
+    };
+    return {
+      current,
+      currentCount: count(current),
+      detected,
+      detectedCount: count(detected),
+      same: path.resolve(current) === path.resolve(detected),
+      suggest: path.resolve(current) !== path.resolve(detected) && count(detected) > count(current),
+    };
+  }),
+
+  'versions:list': wrap(() => {
+    const dir = gameDir();
+    const settings = getStore().data;
+    const running = launcher.status();
+    const list = versionsApi.scanVersions(dir);
+    return list.map((info) => {
+      const modCount = info.corrupted ? 0 : countJars(info.modsDir);
+      const runningNow = running.some((item) => item.id === info.id);
+      if (info.corrupted) return { ...info, modCount, running: runningNow };
+      // 用合并后的完整版本描述算一遍缺失依赖，界面可以直接提示"缺 N 个依赖"
+      let mtime = 0;
+      try {
+        mtime = fs.statSync(info.jsonPath).mtimeMs;
+      } catch (_) {
+        /* ignore */
+      }
+      const key = `${info.id}|${info.jsonPath}|${mtime}`;
+      let cached = missingCache.get(key);
+      if (!cached) {
+        try {
+          const built = launcher.buildLaunch(dir, info.id, { settings, account: {}, skipNatives: true });
+          cached = { missing: built.missing || [], clientJar: built.clientJar };
+        } catch (err) {
+          cached = { missing: [], clientJar: '', error: err.message };
+        }
+        missingCache.set(key, cached);
+      }
+      return {
+        ...info,
+        missing: cached.missing,
+        missingCount: cached.missing.length,
+        clientJar: cached.clientJar,
+        missingError: cached.error || '',
+        modCount,
+        running: runningNow,
+      };
+    });
+  }),
+
+  // 切换版本隔离：给这个版本一个独立的 mods/存档目录，或者改回和其他版本共用
+  'versions:isolate': wrap(({ id, isolated }) => {
+    const versionDir = path.join(gameDir(), 'versions', id);
+    if (!fs.existsSync(versionDir)) throw new Error(`找不到版本 ${id}`);
+    let jsonPath = versionsApi.findVersionJson(versionDir, id);
+    if (!jsonPath) throw new Error(`版本 ${id} 没有 json，无法切换隔离`);
+    let json;
+    try {
+      json = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+    } catch (err) {
+      throw new Error(`版本 JSON 无法解析：${err.message}`);
+    }
+    json.ssclGameDir = isolated ? 'version' : 'root';
+    fs.writeFileSync(jsonPath, JSON.stringify(json, null, 2), 'utf8');
+
+    let copied = 0;
+    if (isolated) {
+      // 打开隔离时把根目录 mods 里的模组复制过去，否则"独立"之后整合包就空了
+      const target = path.join(versionDir, 'mods');
+      const source = path.join(gameDir(), 'mods');
+      try {
+        fs.mkdirSync(target, { recursive: true });
+        for (const name of fs.readdirSync(source)) {
+          if (!/\.jar(\.disabled)?$/i.test(name)) continue;
+          const dest = path.join(target, name);
+          if (fs.existsSync(dest)) continue;
+          fs.copyFileSync(path.join(source, name), dest);
+          copied += 1;
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    missingCache.clear();
+    return {
+      id,
+      isolated: content.isIsolated(gameDir(), id),
+      copied,
+      modsDir: content.resolveDir(gameDir(), 'mods', id),
+      modCount: countJars(content.resolveDir(gameDir(), 'mods', id)),
+    };
+  }),
+
+  'content:count': wrap(({ kind = 'mods', versionId }) => {
+    const dir = content.resolveDir(gameDir(), kind, versionId);
+    return { dir, count: countJars(dir), versionId: versionId || '' };
+  }),
+
+  'versions:doctor': wrap(({ id }) => {
+    const dir = gameDir();
+    try {
+      const built = launcher.buildLaunch(dir, id, { settings: getStore().data, account: {}, skipNatives: true });
+      return {
+        id,
+        missing: built.missing,
+        missingCount: built.missing.length,
+        javaRequired: built.javaRequired,
+        gameRoot: built.gameRoot,
+        clientJar: built.clientJar,
+        memory: built.memory,
+        memoryNotes: built.memoryNotes,
+        corrupted: false,
+      };
+    } catch (err) {
+      return { id, missing: [], missingCount: 0, corrupted: Boolean(err.message.includes('损坏')), error: err.message };
+    }
+  }),
+  'versions:repair': wrap(async ({ id }) => {
+    const result = await download.repairVersion(gameDir(), id, {
+      onProgress: (p) => sendEvent({ type: 'download-progress', id, ...p }),
+      onLog: (line) => sendEvent({ type: 'download-log', id, line }),
+    });
+    missingCache.clear();
+    if (result.failed) {
+      getStore().pushNotification({ title: '依赖补全未完成', body: `${id} 还有 ${result.failed} 个文件失败`, kind: 'warn' });
+    } else {
+      getStore().pushNotification({ title: '依赖已补全', body: `${id} 的依赖文件已就绪`, kind: 'success' });
+    }
+    sendEvent({ type: 'notifications-changed' });
+    return result;
+  }),
+  'versions:detail': wrap(({ id }) => {
+    const { info, json, dir } = versionsApi.resolveVersion(gameDir(), id);
+    return {
+      info: { ...info, raw: undefined },
+      json: { id: json.id, mainClass: json.mainClass, type: json.type, javaVersion: json.javaVersion, assets: json.assets },
+      dir,
+      isolated: content.isIsolated(gameDir(), id),
+      gameRoot: content.versionRoot(gameDir(), id),
+      modsDir: path.join(content.versionRoot(gameDir(), id), 'mods'),
+      javaRequired: info.javaRequired,
+    };
+  }),
+  'versions:launch': wrap(async ({ id }) => {
+    const store = getStore();
+    const settings = store.data;
+    // 已经有一个进程在跑时先拦住，避免"强退后再点没反应"
+    if (launcher.status().some((item) => item.id === id)) {
+      throw new Error(`${id} 已经在运行中，先点「停止游戏」再启动（不用关启动器重开）`);
+    }
+    // 内存填错（多打一个零之类）时先拦下来，别让游戏窗口闪一下就没了
+    const totalMB = Math.round(os.totalmem() / 1024 / 1024);
+    const memSetting = settings.memoryAuto ? memoryHint.recommend() : settings.memory || {};
+    const maxMem = Number(memSetting.max);
+    if (Number.isFinite(maxMem) && maxMem > totalMB) {
+      throw new Error(
+        `最大内存填了 ${maxMem} MB，超过你电脑的可用内存（本机共 ${totalMB} MB）。到「默认配置」把最大内存调到 ${Math.max(1024, Math.round(totalMB * 0.6))} MB 左右再启动。`,
+      );
+    }
+    if (Number.isFinite(maxMem) && maxMem <= 0) {
+      throw new Error('最大内存必须大于 0 MB，请到「默认配置」重新设置');
+    }
+    const stage = (stageId, text, detail) =>
+      sendEvent({ type: 'launch-stage', versionId: id, stage: stageId, text, detail: detail || '' });
+    stage('check', '正在检查版本文件与 Java 环境', '');
+    const account = settings.account || { name: 'Steve' };
+    const launchAccount = {
+      name: account.name,
+      uuid: account.uuid || '',
+      type: account.type === 'msa' ? 'msa' : 'offline',
+      accessToken: '',
+      xuid: '',
+    };
+    if (launchAccount.type === 'msa') {
+      const tokens = await ensureMinecraftToken();
+      launchAccount.accessToken = tokens.accessToken;
+      launchAccount.xuid = tokens.xuid || '';
+    }
+    // 启动日志写到玩家能找到的地方：<游戏目录>/logs/sscl-<版本>-<时间>.log
+    const safeId = String(id).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
+    const logFile = path.join(logsDir(), `sscl-${safeId}-${Date.now()}.log`);
+    lastLogFile = logFile;
+    let logError = '';
+    const writeLog = (text) => {
+      try {
+        fs.appendFileSync(logFile, `${text}\n`, 'utf8');
+      } catch (err) {
+        if (!logError) logError = err.message;
+      }
+    };
+    writeLog(`=== SSCL 启动日志 ===`);
+    writeLog(`时间: ${new Date().toLocaleString()}`);
+    writeLog(`版本: ${id}`);
+    writeLog(`玩家: ${launchAccount.name} (${launchAccount.type})`);
+    writeLog(`游戏目录: ${gameDir()}`);
+    writeLog(`配置: ${store.file || ''}`);
+    // 每次启动都顺手校验一遍依赖（缺什么补什么）：离线安装包首次启动、玩家删过文件都能救回来
+    try {
+      const repaired = await download.repairVersion(gameDir(), id, {
+        onProgress: (p) => {
+          if (p && p.total) {
+            sendEvent({
+              type: 'launch-stage',
+              versionId: id,
+              stage: 'check',
+              text: `正在补全依赖文件 ${p.done || 0}/${p.total}`,
+              detail: p.speed ? `${(p.speed / 1024 / 1024).toFixed(1)} MB/s` : '',
+            });
+          }
+        },
+        onLog: (line) => writeLog(`[repair] ${line}`),
+      });
+      if (repaired.failed) {
+        throw new Error(`还有 ${repaired.failed} 个依赖文件没下载成功，检查网络后在版本详情里点「补全依赖」再试`);
+      }
+      if (repaired.done) writeLog(`[repair] 已自动补全 ${repaired.done} 个依赖文件`);
+      missingCache.clear();
+    } catch (err) {
+      if (/还有 \d+ 个依赖文件/.test(err.message)) throw err;
+      writeLog(`[repair] 自动补全失败（继续尝试启动）：${err.message}`);
+    }
+    const startedAt = Date.now();
+    let stopReadyWatch = null;
+    const result = await launcher.launch(gameDir(), id, {
+      settings,
+      account: launchAccount,
+      onStage: (payload) => sendEvent({ type: 'launch-stage', versionId: id, ...payload }),
+      onLog: ({ stream, line }) => {
+        writeLog(`[${stream}] ${line}`);
+        sendEvent({ type: 'launch-log', versionId: id, stream, line });
+      },
+      onExit: (code) => {
+        if (stopReadyWatch) stopReadyWatch();
+        const stoppedByUser = intentionalStops.delete(id);
+        writeLog(`=== 游戏进程退出，退出码 ${code}${stoppedByUser ? '（玩家手动停止）' : ''} ===`);
+        const crash = code === 0 || stoppedByUser ? null : latestCrashReport(content.versionRoot(gameDir(), id), startedAt);
+        if (crash) {
+          writeLog(`=== 崩溃报告: ${crash.path} ===`);
+          writeLog(`=== ${crash.headline || '（未解析到 Description）'} ===`);
+        }
+        const body = stoppedByUser
+          ? `${id} 已被手动停止`
+          : crash
+            ? `${id} 异常退出（码 ${code}）：${crash.headline || '已生成崩溃报告'}\n崩溃报告：${crash.path}`
+            : `${id} 已退出，退出码 ${code}`;
+        getStore().pushNotification({
+          title: crash ? '游戏崩溃' : stoppedByUser ? '游戏已停止' : '游戏已退出',
+          body,
+          kind: code === 0 || stoppedByUser ? 'success' : 'warn',
+        });
+        sendEvent({ type: 'notifications-changed' });
+        sendEvent({
+          type: 'launch-exit',
+          versionId: id,
+          code,
+          stopped: stoppedByUser,
+          crashReport: crash ? crash.path : '',
+          crashHeadline: crash ? crash.headline : '',
+          logFile,
+        });
+      },
+    });
+    writeLog(`=== 启动命令 ===`);
+    writeLog(`${result.java} ${result.args.join(' ')}`);
+    writeLog(`=== 模组 ${result.modCount} 个（${result.modsDir}），内存 ${result.memory.min}–${result.memory.max} MB ===`);
+    // 盯住游戏自己的 latest.log，等它真正进到主界面再告诉界面"已就绪"，
+    // 这样黑屏期间玩家能看到"正在加载 / 已进入游戏"而不是干等
+    stopReadyWatch = watchGameReady(result.gameRoot, id);
+    getStore().patch({ lastVersionId: id });
+    getStore().pushNotification({
+      title: '游戏已启动',
+      body: `${id} 正在启动（${result.modCount} 个模组，Java ${path.basename(result.java)}）`,
+      kind: 'success',
+    });
+    sendEvent({ type: 'notifications-changed' });
+    sendEvent({ type: 'launch-started', versionId: id, pid: result.pid, logFile });
+    return { ...result, logFile, logError };
+  }),
+  'versions:log-path': wrap(({ id }) => {
+    if (!id) return { dir: logsDir(), file: lastLogFile };
+    const safeId = String(id).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
+    let files = [];
+    try {
+      files = fs
+        .readdirSync(logsDir())
+        .filter((name) => name.startsWith(`sscl-${safeId}-`) && name.endsWith('.log'))
+        .map((name) => {
+          const full = path.join(logsDir(), name);
+          return { path: full, mtime: fs.statSync(full).mtimeMs, size: fs.statSync(full).size };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+    } catch (_) {
+      files = [];
+    }
+    if (files.length) return { dir: logsDir(), file: files[0].path, size: files[0].size };
+    return { dir: logsDir(), file: lastLogFile };
+  }),
+  'logs:open': wrap(() => {
+    const dir = logsDir();
+    shell.openPath(dir);
+    return dir;
+  }),
+  'versions:stop': wrap(({ id }) => {
+    const stopped = launcher.stop(id);
+    if (stopped) intentionalStops.add(id);
+    return stopped;
+  }),
+  // 供界面恢复"正在运行"状态（重开启动器 / 强退游戏后自检）
+  'launch:status': wrap(() =>
+    launcher.status().map((item) => ({
+      ...item,
+      versionId: item.id,
+      logFile: lastLogFile,
+    })),
+  ),
+  'versions:reveal': wrap(({ id }) => shell.showItemInFolder(path.join(gameDir(), 'versions', id))),
+  'versions:delete': wrap(({ id }) => {
+    fs.rmSync(path.join(gameDir(), 'versions', id), { recursive: true, force: true });
+    return true;
+  }),
+  'versions:import': wrap(async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile', 'openDirectory'],
+      filters: [{ name: '版本包', extensions: ['zip', 'jar', 'json'] }],
+      title: '选择要导入的版本 / 整合包',
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    const target = res.filePaths[0];
+    const versionsRoot = path.join(gameDir(), 'versions');
+    fs.mkdirSync(versionsRoot, { recursive: true });
+    const stats = fs.statSync(target);
+    const imported = [];
+    if (stats.isDirectory()) {
+      const hasVersions = fs.existsSync(path.join(target, 'versions'));
+      if (hasVersions) {
+        for (const entry of fs.readdirSync(path.join(target, 'versions'), { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          fs.cpSync(path.join(target, 'versions', entry.name), path.join(versionsRoot, entry.name), { recursive: true });
+          imported.push(entry.name);
+        }
+      } else {
+        const name = path.basename(target);
+        fs.cpSync(target, path.join(versionsRoot, name), { recursive: true });
+        imported.push(name);
+      }
+    } else if (/\.zip$/i.test(target)) {
+      const name = path.basename(target, path.extname(target));
+      const dest = path.join(versionsRoot, name);
+      const zip = new AdmZip(target);
+      zip.extractAllTo(dest, true);
+      const inner = fs.readdirSync(dest);
+      if (inner.includes('versions')) {
+        fs.cpSync(path.join(dest, 'versions'), versionsRoot, { recursive: true });
+        fs.rmSync(dest, { recursive: true, force: true });
+      }
+      imported.push(name);
+    } else {
+      const name = path.basename(target, path.extname(target));
+      const dir = path.join(versionsRoot, name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.copyFileSync(target, path.join(dir, `${name}${path.extname(target)}`));
+      imported.push(name);
+    }
+    getStore().pushNotification({ title: '导入完成', body: `已导入 ${imported.length} 个版本`, kind: 'success' });
+    return { canceled: false, imported };
+  }),
+
+  'java:detect': wrap(async () => {
+    const list = launcher.detectJava();
+    const out = [];
+    for (const p of list) out.push({ path: p, major: await launcher.javaMajorVersion(p) });
+    return out;
+  }),
+
+  'content:list': wrap(({ kind, versionId }) => content.listContent(gameDir(), kind, { versionId })),
+  'content:toggle': wrap(({ path: p }) => ({ path: content.toggleContent(p) })),
+  'content:delete': wrap(({ path: p }) => content.deleteContent(p)),
+  'content:reveal': wrap(({ path: p }) => shell.showItemInFolder(p)),
+  'content:open-dir': wrap(({ kind, versionId }) => {
+    const dir = content.resolveDir(gameDir(), kind, versionId);
+    fs.mkdirSync(dir, { recursive: true });
+    return shell.openPath(dir);
+  }),
+  'mods:meta': wrap(({ paths }) => paths.map((p) => ({ path: p, ...content.readModMeta(p) }))),
+
+  'servers:list': wrap(() => content.readServers(gameDir())),
+  'servers:save': wrap(({ servers }) => {
+    content.writeServers(gameDir(), servers);
+    return content.readServers(gameDir());
+  }),
+
+  'linkup:status': wrap(() => ({
+    frp: linkup.frpStatus(),
+    voxlink: linkup.voxlinkStatus(),
+    terracotta: linkup.terracottaStatus(),
+    ips: linkup.localIPv4List(),
+  })),
+  'linkup:frp-detect': wrap(({ frpcPath } = {}) => linkup.detectFrpc(frpcPath)),
+  'linkup:frp-download': wrap(async () => {
+    const progress = (p) => sendEvent({ type: 'frp-progress', ...p });
+    return linkup.downloadFrpc(progress);
+  }),
+  'linkup:frp-test': wrap(({ host, port }) => linkup.tcpTest(host, Number(port) || 7000)),
+  'linkup:frp-start': wrap(async (cfg) => {
+    const store = getStore();
+    store.set('linkup.frp', { ...store.get('linkup.frp'), ...cfg });
+    return linkup.startFrp({ ...store.get('linkup.frp') });
+  }),
+  'linkup:frp-stop': wrap(() => linkup.stopFrp()),
+  'linkup:voxlink-create': wrap((cfg) => {
+    const store = getStore();
+    store.set('linkup.voxlink', { ...store.get('linkup.voxlink'), ...cfg });
+    return linkup.createVoxLinkRoom(cfg);
+  }),
+  'linkup:voxlink-join': wrap(({ code }) => linkup.joinVoxLinkRoom({ code })),
+  'linkup:voxlink-stop': wrap(() => {
+    linkup.stopVoxLinkHost();
+    return true;
+  }),
+  'linkup:tc-download': wrap(async () => {
+    const result = await linkup.downloadTerracotta((p) => sendEvent({ type: 'tc-progress', ...p }));
+    const store = getStore();
+    store.set('linkup.terracotta', {
+      toolPath: result.path,
+      sha256: result.sha256,
+      verified: result.verified,
+      version: result.version,
+    });
+    return result;
+  }),
+  'linkup:tc-verify': wrap(({ filePath }) => {
+    const crypto = require('crypto');
+    const digest = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    return { path: filePath, sha256: digest, size: fs.statSync(filePath).size };
+  }),
+  'linkup:tc-start': wrap(({ toolPath }) => linkup.startTerracotta(toolPath || getStore().get('linkup.terracotta.toolPath'))),
+  'linkup:tc-input': wrap(({ text }) => linkup.terracottaInput(text)),
+  'linkup:tc-stop': wrap(() => linkup.stopTerracotta()),
+
+  'direct:status': wrap(() => directnet.snapshot()),
+  'direct:discover': wrap(() => directnet.discover()),
+  'direct:lan-worlds': wrap(() => directnet.scanLanWorlds()),
+  'direct:host-start': wrap(async ({ mcPort, nickname, useUpnp } = {}) => {
+    getStore().patch({ linkup: { direct: { nickname: nickname || '', mcPort: Number(mcPort) || 25565 } } });
+    return directnet.startHost({ mcPort, nickname, useUpnp: useUpnp !== false });
+  }),
+  'direct:host-stop': wrap(() => directnet.stopHost()),
+  'direct:join': wrap(async ({ code }) => {
+    const result = await directnet.join({ code });
+    getStore().patch({ linkup: { direct: { lastCode: result.code } } });
+    return result;
+  }),
+  'direct:leave': wrap(() => directnet.leave()),
+  'direct:add-server': wrap(({ name, port }) => {
+    const address = `127.0.0.1:${Number(port) || 25565}`;
+    const list = content.readServers(gameDir());
+    const exist = list.find((s) => s.ip === address);
+    if (exist) return { address, added: false };
+    list.push({ name: name || 'SSCL 联机房间', ip: address });
+    content.writeServers(gameDir(), list);
+    return { address, added: true };
+  }),
+
+  'relay:status': wrap(() => relay.snapshot()),
+  'relay:config-save': wrap(({ host, signalPort, relayPort } = {}) => {
+    const config = relay.setConfig({ host, signalPort, relayPort });
+    getStore().patch({ linkup: { relay: config } });
+    return config;
+  }),
+  'relay:host-start': wrap(async ({ mcPort, nickname, endpoints, code, versionId } = {}) =>
+    relay.startHost({
+      mcPort,
+      nickname,
+      endpoints: Array.isArray(endpoints) ? endpoints : [],
+      code,
+      modsDir: modsDirFor(versionId),
+      mcVersion: getStore().get('lastVersionId') || '',
+    }),
+  ),
+  'relay:host-stop': wrap(() => relay.stopHost()),
+  'relay:join': wrap(async ({ code, versionId }) => {
+    const result = await relay.join({ code, modsDir: modsDirFor(versionId) });
+    getStore().patch({ linkup: { relayCode: result.code } });
+    return result;
+  }),
+  'relay:leave': wrap(() => relay.leave()),
+  'relay:switch': wrap(({ mode }) => relay.switchMode(mode)),
+  'relay:resolve': wrap(({ code }) => relay.resolveRoom(code)),
+
+  'download:manifest': wrap(async () => {
+    const list = await download.listVersionsManifest();
+    return list
+      .filter((v) => v.type === 'release' || v.type === 'snapshot')
+      .slice(0, 120)
+      .map((v) => ({ id: v.id, type: v.type, releaseTime: v.releaseTime }));
+  }),
+  'download:config': wrap(() => download.getConfig()),
+  'download:config-save': wrap((cfg) => {
+    const next = download.setConfig(cfg || {});
+    getStore().patch({ download: next });
+    return next;
+  }),
+  'download:version': wrap(async ({ id }) => {
+    const result = await download.installVersion(gameDir(), id, {
+      onProgress: (p) => sendEvent({ type: 'download-progress', id, ...p }),
+      onLog: (line) => sendEvent({ type: 'download-log', id, line }),
+    });
+    getStore().pushNotification({
+      title: '版本下载完成',
+      body: `${id} 已安装${result.failed ? `（${result.failed} 个文件失败，可重试）` : ''}`,
+      kind: result.failed ? 'warn' : 'success',
+    });
+    sendEvent({ type: 'notifications-changed' });
+    return result;
+  }),
+  'download:retry': wrap(async ({ id }) => {
+    const result = await download.retryFailed(id, {
+      onProgress: (p) => sendEvent({ type: 'download-progress', id, ...p }),
+      onLog: (line) => sendEvent({ type: 'download-log', id, line }),
+    });
+    return result;
+  }),
+  'download:failures': wrap(({ id }) => download.failedList(id)),
+
+  'loaders:catalog': wrap(({ loader }) => Object.entries(loaders.LOADERS).map(([key, meta]) => ({ key, ...meta })).filter((item) => !loader || item.key === loader)),
+  'loaders:versions': wrap(({ loader, mcVersion }) => loaders.listLoaderVersions(loader, mcVersion)),
+  'loaders:install': wrap(async ({ loader, mcVersion, loaderVersion, javaPath }) => {
+    if (loaderTask) throw new Error('已有加载器安装任务在进行中，请等待完成');
+    loaderTask = loaders.installLoader(gameDir(), {
+      loader,
+      mcVersion,
+      loaderVersion,
+      javaPath,
+      onLog: (line) => sendEvent({ type: 'loader-log', line }),
+      onProgress: (p) => sendEvent({ type: 'loader-progress', ...p }),
+    });
+    let result;
+    try {
+      result = await loaderTask;
+    } finally {
+      loaderTask = null;
+    }
+    getStore().pushNotification({
+      title: '加载器安装完成',
+      body: `${result.id} 已就绪，可以直接启动`,
+      kind: 'success',
+    });
+    sendEvent({ type: 'notifications-changed' });
+    return result;
+  }),
+  'loaders:import-installer': wrap(async () => {
+    if (loaderTask) throw new Error('已有加载器安装任务在进行中，请等待完成');
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      filters: [{ name: '安装器', extensions: ['jar'] }],
+      title: '选择 Forge / NeoForge 安装器 jar',
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    loaderTask = loaders.importInstaller(gameDir(), res.filePaths[0], {
+      onLog: (line) => sendEvent({ type: 'loader-log', line }),
+      onProgress: (p) => sendEvent({ type: 'loader-progress', ...p }),
+    });
+    let result;
+    try {
+      result = await loaderTask;
+    } finally {
+      loaderTask = null;
+    }
+    getStore().pushNotification({ title: '加载器安装完成', body: `${result.id} 已就绪`, kind: 'success' });
+    sendEvent({ type: 'notifications-changed' });
+    return { canceled: false, ...result };
+  }),
+  'loaders:detect-installer': wrap(({ filePath }) => loaders.detectInstaller(filePath)),
+  'download:modrinth-search': wrap(({ query, loader }) => download.searchModrinth(query, { loader })),
+  'download:modrinth-install': wrap(({ projectId, loader, versionId }) =>
+    download.installModrinthProject(projectId, gameDir(), { loader, versionId, onLog: (line) => sendEvent({ type: 'mod-log', line }) }),
+  ),
+
+  'hub:search': wrap((opts) => contenthub.search(opts)),
+  'hub:game-versions': wrap(() => contenthub.gameVersions()),
+  'hub:files': wrap((opts) => contenthub.files(opts)),
+  'hub:install': wrap(async (opts) => {
+    const result = await contenthub.install({
+      ...opts,
+      gameDir: gameDir(),
+      onProgress: (p) => sendEvent({ type: 'hub-progress', ...p }),
+      onLog: (line) => sendEvent({ type: 'hub-log', line }),
+    });
+    getStore().pushNotification({ title: '安装完成', body: `${result.filename} 已安装到 ${result.dir}`, kind: 'success' });
+    sendEvent({ type: 'notifications-changed' });
+    return result;
+  }),
+  'hub:modpack': wrap(async (opts) => {
+    const result = await contenthub.installModpack({
+      ...opts,
+      gameDir: gameDir(),
+      onProgress: (p) => sendEvent({ type: 'hub-progress', ...p }),
+      onLog: (line) => sendEvent({ type: 'hub-log', line }),
+    });
+    getStore().pushNotification({
+      title: '整合包安装完成',
+      body: `${result.name} 已创建版本「${result.id}」`,
+      kind: 'success',
+    });
+    sendEvent({ type: 'notifications-changed' });
+    return result;
+  }),
+
+  'auth:status': wrap(() => accountInfo()),
+  'auth:device-start': wrap(() => auth.startDeviceCode()),
+  'auth:device-poll': wrap(async ({ deviceCode }) => {
+    const res = await auth.pollDeviceCode(deviceCode);
+    if (res.pending) return { pending: true, interval: res.interval };
+    const result = await auth.loginWithMicrosoft(res.accessToken, res.refreshToken);
+    saveLogin(result);
+    getStore().pushNotification({ title: '正版登录成功', body: `已登录微软账号 ${result.name}`, kind: 'success' });
+    sendEvent({ type: 'notifications-changed' });
+    return { pending: false, account: accountInfo() };
+  }),
+  'auth:refresh': wrap(async () => {
+    const tokens = await ensureMinecraftToken();
+    const profile = await auth.fetchProfile(tokens.accessToken);
+    const skin = auth.pickSkin(profile);
+    getStore().patch({ account: { ...getStore().get('account'), skinUrl: skin.url, skinVariant: skin.variant } });
+    sendEvent({ type: 'account-changed' });
+    return accountInfo();
+  }),
+  'auth:offline': wrap(({ name }) => {
+    const finalName = String(name || '').trim() || 'Steve';
+    getStore().patch({
+      auth: { kind: 'offline', accessToken: '', refreshToken: '', expiresAt: 0, xuid: '' },
+      account: { name: finalName, uuid: '', type: 'offline', skinUrl: '', skinVariant: 'classic' },
+    });
+    sendEvent({ type: 'account-changed' });
+    return accountInfo();
+  }),
+  'auth:remember': wrap(({ remember }) => {
+    const value = remember !== false;
+    getStore().patch({ auth: { remember: value } });
+    if (!value) clearSession();
+    return accountInfo();
+  }),
+  'auth:logout': wrap(() => {
+    clearSession();
+    return accountInfo();
+  }),
+
+  'skin:list': wrap(() => listSkins()),
+  'skin:load': wrap(({ filePath }) => {
+    const data = fs.readFileSync(filePath);
+    return { dataUrl: `data:image/png;base64,${data.toString('base64')}`, size: data.length };
+  }),
+  'skin:apply': wrap(async ({ filePath, name, variant }) => {
+    const store = getStore();
+    const account = store.get('account') || {};
+    const target = path.join(skinDir(), `${(name || 'skin').replace(/[\\/:*?"<>|]/g, '_')}.png`);
+    if (filePath) fs.copyFileSync(filePath, target);
+    store.patch({ account: { ...account, skin: target, skinVariant: variant || account.skinVariant || 'classic' } });
+    let uploaded = false;
+    let uploadError = '';
+    if (account.type === 'msa') {
+      try {
+        const tokens = await ensureMinecraftToken();
+        await auth.uploadSkin(tokens.accessToken, fs.readFileSync(target), variant || account.skinVariant || 'classic');
+        const profile = await auth.fetchProfile(tokens.accessToken);
+        const skin = auth.pickSkin(profile);
+        store.patch({ account: { ...store.get('account'), skinUrl: skin.url, skinVariant: skin.variant } });
+        uploaded = true;
+        sendEvent({ type: 'account-changed' });
+      } catch (err) {
+        uploadError = err.message;
+      }
+    }
+    return { path: target, uploaded, uploadError };
+  }),
+  // 自制皮肤：渲染层画好后以 base64 PNG 提交保存
+  'skin:save-data': wrap(({ dataUrl, name }) => {
+    const raw = String(dataUrl || '').replace(/^data:image\/png;base64,/, '');
+    if (!raw) throw new Error('没有可保存的皮肤数据');
+    const buffer = Buffer.from(raw, 'base64');
+    if (buffer.length < 32 || buffer[0] !== 0x89 || buffer[1] !== 0x50) throw new Error('皮肤数据不是有效的 PNG');
+    const safe = (name || `my-skin-${Date.now()}`).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
+    const target = path.join(skinDir(), `${safe}.png`);
+    fs.writeFileSync(target, buffer);
+    return { path: target, size: buffer.length };
+  }),
+  'skin:search-online': wrap(({ keyword, page }) => skinshop.searchSkins(keyword, page)),
+  'skin:download-online': wrap(async ({ tid, name }) => {
+    const dir = path.join(app.getPath('userData'), 'skins');
+    return skinshop.downloadSkin(tid, dir, name);
+  }),
+  'skin:import': wrap(async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      filters: [{ name: '皮肤图片', extensions: ['png'] }],
+      title: '选择皮肤文件（64x64 或 64x32 PNG）',
+    });
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    const src = res.filePaths[0];
+    const target = path.join(skinDir(), path.basename(src));
+    fs.copyFileSync(src, target);
+    return { canceled: false, path: target };
+  }),
+  'skin:delete': wrap(({ filePath }) => {
+    fs.rmSync(filePath, { force: true });
+    return true;
+  }),
+
+  'notifications:list': wrap(() => getStore().get('notifications') || []),
+  'notifications:push': wrap((notif) => getStore().pushNotification(notif)),
+  'notifications:clear': wrap(() => {
+    getStore().set('notifications', []);
+    return [];
+  }),
+  'notifications:read-all': wrap(() => {
+    const list = (getStore().get('notifications') || []).map((n) => ({ ...n, read: true }));
+    getStore().set('notifications', list);
+    return list;
+  }),
+
+  // 检查更新：更新源可配置，失败必须带原因返回给界面
+  'update:check': wrap(async () => {
+    const source = getStore().get('update.source') || '';
+    const result = await updateApi.check(source);
+    getStore().patch({ update: { lastCheck: Date.now(), lastVersion: result.version } });
+    return result;
+  }),
+  'update:download': wrap(async ({ url, name }) => {
+    const dir = path.join(app.getPath('userData'), 'updates');
+    fs.mkdirSync(dir, { recursive: true });
+    return updateApi.downloadUpdate({
+      url,
+      name,
+      dir,
+      onProgress: (p) => sendEvent({ type: 'update-progress', ...p }),
+    });
+  }),
+  'update:run': wrap(async ({ filePath }) => {
+    if (!filePath || !fs.existsSync(filePath)) throw new Error('安装包不存在，请重新下载');
+    const message = await shell.openPath(filePath);
+    if (message) throw new Error(`无法打开安装包：${message}`);
+    return true;
+  }),
+  'update:reveal': wrap(({ filePath }) => {
+    if (filePath && fs.existsSync(filePath)) shell.showItemInFolder(filePath);
+    else shell.openPath(path.join(app.getPath('userData'), 'updates'));
+    return true;
+  }),
+
+  // 内存优化：只给建议和预设，是否启用由用户决定
+  'memory:summary': wrap(() => memoryHint.summary()),
+  'memory:apply-recommend': wrap(() => {
+    const info = memoryHint.recommend();
+    getStore().patch({ memory: { min: info.min, max: info.max }, memoryAuto: true });
+    return { ...info, memoryAuto: true };
+  }),
+  'memory:apply-preset': wrap(({ presetId }) => {
+    const preset = memoryHint.PRESETS.find((item) => item.id === presetId);
+    if (!preset) throw new Error('未知的 JVM 预设');
+    const merged = memoryHint.mergePreset(getStore().get('jvmArgs') || '', preset.args);
+    getStore().patch({ jvmArgs: merged, jvmPreset: preset.id });
+    return { jvmArgs: merged, preset };
+  }),
+
+  'relay:rooms': wrap(() => relay.listRooms()),
+
+  'system:stats': wrap(() => {
+    const mem = process.memoryUsage();
+    let versionCount = 0;
+    let modCount = 0;
+    try {
+      versionCount = versionsApi.scanVersions(gameDir()).length;
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      modCount = content.listContent(gameDir(), 'mods').items.length;
+    } catch (_) {
+      /* ignore */
+    }
+    return {
+      versionCount,
+      modCount,
+      rss: Math.round(mem.rss / 1024 / 1024),
+      freeMem: Math.round(os.freemem() / 1024 / 1024),
+      totalMem: Math.round(os.totalmem() / 1024 / 1024),
+      uptime: Math.round(process.uptime()),
+    };
+  }),
+
+  'splash:done': wrap(() => {
+    revealMain();
+    return true;
+  }),
+};
+
+Object.entries(handlers).forEach(([channel, fn]) => ipcMain.handle(channel, fn));

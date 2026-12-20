@@ -1,0 +1,38 @@
+# 方案 C 一键安装包配置：内置启动器 + Java 21 + 版本文件 + 自研模组
+appId: com.sscl.launcher
+productName: SSCL
+copyright: Copyright © 2026 SSCL
+publish: null
+directories:
+  output: dist-offline
+  buildResources: app/assets
+files:
+  - app/**/*
+  - package.json
+protocols:
+  - name: SSCL 联机邀请
+    schemes:
+      - sscl
+extraFiles:
+  - from: build/payload/game
+    to: .
+  - from: build/payload/jre21
+    to: jre21
+win:
+  icon: app/assets/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: SSCL
+  installerIcon: app/assets/icon.ico
+  uninstallerIcon: app/assets/icon.ico
+  installerHeaderIcon: app/assets/icon.ico
+  include: scripts/installer.nsh
+  artifactName: SSCL-${version}-full-setup.exe

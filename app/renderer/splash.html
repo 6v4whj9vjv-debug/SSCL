@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:" />
+<title>SSCL</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: transparent; overflow: hidden; }
+  body {
+    font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+    color: #efe9ee; user-select: none;
+    display: grid; place-items: center;
+  }
+  .splash {
+    position: relative; width: 620px; height: 368px; border-radius: 20px; overflow: hidden;
+    border: 1px solid rgba(255,255,255,.1);
+    background:
+      radial-gradient(620px 380px at 15% -20%, rgba(104, 62, 190, .85), transparent 62%),
+      radial-gradient(520px 340px at 88% 6%, rgba(40, 74, 178, .8), transparent 60%),
+      radial-gradient(460px 320px at 96% 88%, rgba(32, 128, 178, .62), transparent 62%),
+      radial-gradient(520px 380px at 26% 104%, rgba(78, 46, 150, .82), transparent 62%),
+      linear-gradient(150deg, #0d1228, #070a18 52%, #110d26);
+    box-shadow: 0 30px 80px rgba(2, 4, 16, .7), inset 0 1px 0 rgba(200, 210, 255, .1);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    animation: splash-in .45s cubic-bezier(.22,.9,.24,1) both;
+  }
+  .splash::after {
+    content: ''; position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(120% 80% at 50% 0%, rgba(255,255,255,.06), transparent 55%);
+  }
+  @keyframes splash-in { from { opacity: 0; transform: scale(.965); } to { opacity: 1; transform: scale(1); } }
+
+  .stage { position: relative; width: 96px; height: 96px; margin-bottom: 22px; }
+  .cube { position: absolute; inset: 0; animation: cube-float 3.2s ease-in-out infinite; }
+  @keyframes cube-float { 0%,100% { transform: translateY(-2px); } 50% { transform: translateY(3px); } }
+  img.cube {
+    width: 96px; height: 96px; object-fit: contain; display: block;
+    filter: drop-shadow(0 12px 22px rgba(120, 100, 255, .5));
+    animation: cube-in .6s cubic-bezier(.2,.9,.3,1) both, cube-float 3.2s ease-in-out .6s infinite;
+  }
+  @keyframes cube-in { from { opacity: 0; transform: translateY(12px) scale(.86); } to { opacity: 1; transform: none; } }
+  .face { position: absolute; opacity: 0; animation: face-in .55s cubic-bezier(.2,.9,.3,1) forwards; }
+  .face.top    { animation-delay: .12s; }
+  .face.left   { animation-delay: .26s; }
+  .face.right  { animation-delay: .4s; }
+  @keyframes face-in { from { opacity: 0; transform: translateY(10px) scale(.9); } to { opacity: 1; transform: none; } }
+  .halo {
+    position: absolute; inset: -26px; border-radius: 50%;
+    background: radial-gradient(circle, rgba(157,143,255,.36), rgba(157,143,255,0) 66%);
+    filter: blur(6px); animation: halo 2.6s ease-in-out infinite;
+  }
+  @keyframes halo { 0%,100% { opacity: .55; transform: scale(.92); } 50% { opacity: 1; transform: scale(1.04); } }
+
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand h1 { font-size: 26px; letter-spacing: 5px; font-weight: 700; }
+  .brand span { font-size: 11px; color: #93a0c6; letter-spacing: 1px; }
+  .tagline { margin-top: 8px; font-size: 12px; color: #8b94b8; letter-spacing: .6px; }
+
+  .progress { margin-top: 30px; width: 300px; }
+  .bar { height: 3px; border-radius: 999px; background: rgba(255,255,255,.1); overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, #c3b8ff, #7a6af0); box-shadow: 0 0 12px rgba(140,124,255,.7);
+    transition: width .35s cubic-bezier(.3,.8,.4,1); }
+  .meta { display: flex; justify-content: space-between; margin-top: 10px; font-size: 11px; color: #7d87a8; }
+  .meta .step { color: #c1c9e8; }
+</style>
+</head>
+<body>
+  <div class="splash">
+    <div class="stage">
+      <div class="halo"></div>
+      <img class="cube" src="../assets/icon.png" alt="SSCL" draggable="false" />
+    </div>
+    <div class="brand"><h1>SSCL</h1><span id="splashVer">v0.0.0</span></div>
+    <div class="progress">
+      <div class="bar"><i id="bar"></i></div>
+    </div>
+  </div>
+
+<script>
+  // 版本号由主进程通过 ?ver= 传入，避免打包后写死
+  const ver = new URLSearchParams(location.search).get('ver');
+  if (ver) document.getElementById('splashVer').textContent = `v${ver}`;
+  const bar = document.getElementById('bar');
+  let value = 0;
+  const timer = setInterval(() => {
+    value = Math.min(100, value + 9 + Math.random() * 13);
+    bar.style.width = `${value}%`;
+    if (value >= 100) {
+      clearInterval(timer);
+      setTimeout(() => window.sscl.invoke('splash:done'), 200);
+    }
+  }, 150);
+</script>
+</body>
+</html>
