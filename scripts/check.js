@@ -30,12 +30,27 @@ for (const target of TARGETS) {
   else files.push(abs);
 }
 
+const os = require('os');
+
 let failed = 0;
 for (const file of files) {
   const isModule = file.includes(`${path.sep}renderer${path.sep}`);
-  const args = ['--check'];
-  if (isModule) args.push('--input-type=module');
-  const result = spawnSync(process.execPath, [...args, file], { encoding: 'utf8' });
+  let target = file;
+  let temp = null;
+  if (isModule) {
+    // 渲染层是原生 ESM，用 .mjs 副本让 node --check 按模块语法检查
+    temp = path.join(os.tmpdir(), `sscl-check-${process.pid}-${path.basename(file, '.js')}.mjs`);
+    fs.copyFileSync(file, temp);
+    target = temp;
+  }
+  const result = spawnSync(process.execPath, ['--check', target], { encoding: 'utf8' });
+  if (temp) {
+    try {
+      fs.unlinkSync(temp);
+    } catch (_) {
+      /* ignore */
+    }
+  }
   if (result.status !== 0) {
     failed += 1;
     console.error(`✗ ${path.relative(ROOT, file)}`);
