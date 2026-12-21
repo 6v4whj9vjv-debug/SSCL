@@ -4,11 +4,12 @@ import { launchWithAnimation } from '../launchfx.js';
 import { loadImage, drawHead, drawDefaultHead } from '../skinrender.js';
 
 export async function mount(container, ctx) {
-  const [info, versions, stats, skins] = await Promise.all([
+  const [info, versions, stats, skins, dirs] = await Promise.all([
     call('app:info'),
     call('versions:list'),
     call('system:stats'),
     call('skin:list'),
+    call('game:dirs').catch(() => null),
   ]);
   const settings = info.store;
   const account = settings.account || { name: 'Steve' };
@@ -41,8 +42,12 @@ export async function mount(container, ctx) {
   const rssPct = Math.min(100, Math.round(((stats.rss || 0) / (stats.totalMem || 8192)) * 100));
 
   // 后台还有游戏在跑时给一条能直接处理的提示（强退过的玩家最需要这个）
-  const externalBar = (list) =>
-    list && list.length
+  // 目录对齐提示：默认目录和"最近装/玩的实例"不在一个地方时，首页直接把选择摆出来
+  const currentDirInfo = (dirs && dirs.current) || { path: info.gameDir, count: versions.length, newest: 0 };
+  const suggestDir = (dirs && dirs.suggest) || null;
+  const autoNote = info.store.gameDirAutoNote || '';
+
+  const externalBar = (list) =>    list && list.length
       ? `<div class="external-bar">
           <span class="dot warn"></span>
           <div class="eb-text">
@@ -63,10 +68,30 @@ export async function mount(container, ctx) {
             ? `已安装 ${versions.length} 个版本${brokenCount ? `（其中 ${brokenCount} 个缺 json，列表里标了「损坏」）` : ''}，当前版本 ${modCount} 个模组。`
             : '还没有安装游戏版本，先从一个版本开始。'
         }</div>
-        <button class="dir-line" id="homeDir" title="切换游戏目录">
+        <button class="dir-line" id="homeDir" title="切换 / 恢复游戏目录">
           ${icon('folderOpen')}<span class="dir-path">${esc(info.gameDir || '')}</span>
           <span class="dir-op">切换 / 恢复</span>
         </button>
+        ${
+          autoNote
+            ? `<div class="hint-bar compact" id="homeDirNote" data-note="${esc(autoNote)}">
+                <div class="hint-text"><b>${esc(autoNote)}</b></div>
+                <button class="btn sm ghost" data-restore>恢复上一次</button>
+                <button class="btn sm ghost" data-ack>知道了</button>
+              </div>`
+            : ''
+        }
+        ${
+          suggestDir
+            ? `<div class="hint-bar compact" id="homeDirSuggest">
+                <div class="hint-text">
+                  <b>${suggestDir.hasLast ? '你最近用的实例在另一个目录里' : '另一个目录里有更新的实例'}：${esc(suggestDir.path)}（${suggestDir.count} 个版本）</b>
+                  <div class="text-xs muted">现在读取的是 ${esc(currentDirInfo.path)}（${currentDirInfo.count} 个版本）。切过去只改读取位置，随时可以切回来。</div>
+                </div>
+                <button class="btn sm primary" data-switch="${esc(suggestDir.path)}">切过去</button>
+              </div>`
+            : ''
+        }
       </div>
       <button class="btn" id="homeAccount" title="切换账户 / 正版登录">
         ${icon(account.type === 'msa' ? 'shield' : 'user')}
@@ -292,6 +317,45 @@ export async function mount(container, ctx) {
     dirBtn.addEventListener('click', async () => {
       const { openGameDirDialog } = await import('../dirdialog.js');
       openGameDirDialog({ onChanged: () => ctx.navigate('home', {}, { push: false }) });
+    });
+  }
+
+  const dirNote = $('#homeDirNote', container);
+  if (dirNote) {
+    dirNote.querySelector('[data-ack]').addEventListener('click', async () => {
+      await call('settings:patch', { gameDirAutoNote: '' }).catch(() => {});
+      dirNote.remove();
+    });
+    dirNote.querySelector('[data-restore]').addEventListener('click', async () => {
+      try {
+        const res = await call('game:restore-dir');
+        await call('settings:patch', { gameDirAutoNote: '' }).catch(() => {});
+        toast(`已恢复到 ${res.after.path}（${res.after.count} 个版本）`, 'ok', 4200);
+        ctx.navigate('home', {}, { push: false });
+      } catch (err) {
+        toast(`恢复失败：${err.message}`, 'err', 4600);
+      }
+    });
+  }
+  const dirSuggest = $('#homeDirSuggest', container);
+  if (dirSuggest) {
+    dirSuggest.querySelector('[data-switch]').addEventListener('click', async () => {
+      const target = dirSuggest.querySelector('[data-switch]').dataset.switch;
+      const yes = await confirmDialog({
+        title: '切到最近的实例目录',
+        message:
+          `现在读取：${currentDirInfo.path}（${currentDirInfo.count} 个版本）\n` +
+          `切换到：${target}\n\n只改启动器读取的位置，不会移动或删除文件；原来的目录会记着，可以随时恢复。`,
+        confirmText: '切换过去',
+      });
+      if (!yes) return;
+      try {
+        const res = await call('game:switch-dir', { dir: target });
+        toast(`已切换到 ${res.after.path}（${res.after.count} 个版本）`, 'ok', 4200);
+        ctx.navigate('home', {}, { push: false });
+      } catch (err) {
+        toast(`切换失败：${err.message}`, 'err', 5000);
+      }
     });
   }
   const bindKill = (scope) => {

@@ -16,6 +16,7 @@ const SHEET_GROUPS = [
       { id: 'versions', label: '游戏版本', icon: 'package' },
       { id: 'downloads', label: '下载中心', icon: 'download', action: 'downloads' },
       { id: 'servers', label: '服务器列表', icon: 'server' },
+      { id: 'logs', label: '启动日志', icon: 'archive' },
     ],
   },
   {
@@ -30,10 +31,7 @@ const SHEET_GROUPS = [
   },
   {
     title: '联机',
-    items: [
-      { id: 'direct', label: '直连星空', icon: 'sparkles' },
-      { id: 'linkup', label: '其他联机方式', icon: 'link' },
-    ],
+    items: [{ id: 'direct', label: '联机（房间码 / 邀请链接）', icon: 'globe' }],
   },
   {
     title: '个性化',
@@ -46,8 +44,9 @@ const SHEET_GROUPS = [
 ];
 
 const LABELS = (() => {
-  const map = { home: '首页', versions: '游戏版本', modpanel: '资源库', direct: '联机' };
+  const map = { home: '首页', versions: '游戏版本', modpanel: '资源库', direct: '联机', logs: '启动日志' };
   for (const group of SHEET_GROUPS) for (const item of group.items) map[item.id] = item.label;
+  map.linkup = '联机 · 其他方式';
   return map;
 })();
 
@@ -62,6 +61,7 @@ const PAGE_MODULES = {
   servers: './pages/servers.js',
   linkup: './pages/linkup.js',
   direct: './pages/direct.js',
+  logs: './pages/logs.js',
   defaults: './pages/defaults.js',
   skins: './pages/skins.js',
   settings: './pages/settings.js',

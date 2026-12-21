@@ -181,7 +181,7 @@ export async function mount(container, ctx) {
             <button class="btn primary" id="vLoader">${icon('package')}安装加载器</button>
             <button class="btn" id="vDownload">${icon('download')}从镜像下载</button>
             <button class="btn" id="vImport">${icon('upload')}导入版本</button>
-            <button class="btn ghost" id="vLogs" title="打开启动日志目录">${icon('folderOpen')}</button>
+            <button class="btn ghost" id="vLogs" title="查看启动日志">${icon('archive')}</button>
             <button class="btn ghost" id="vRefresh">${icon('refresh')}</button>
           </div>
         </div>
@@ -292,9 +292,7 @@ export async function mount(container, ctx) {
     $('#vLoader', container).addEventListener('click', () => {
       openLoaderDialog({ versions, onDone: load });
     });
-    $('#vLogs', container).addEventListener('click', () => {
-      call('logs:open').catch((err) => toast(err.message, 'err'));
-    });
+    $('#vLogs', container).addEventListener('click', () => ctx.navigate('logs'));
     $('#vDownload', container).addEventListener('click', async () => {
       const mod = await import('./downloads.js');
       mod.openDownloadCenter({ onInstalled: load });

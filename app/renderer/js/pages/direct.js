@@ -82,10 +82,13 @@ function handleEvent(event) {
 function renderShell() {
   root.innerHTML = `
     <div class="page-head">
-      <button class="back-link" data-back>${icon('chevronLeft', 'style="width:13px;height:13px;display:inline-block;vertical-align:-2px"')} 返回联机方式</button>
-      <div class="head-row" style="margin-top:8px">
+      <div class="mode-tabs">
+        <button class="active">直连星空（自研）</button>
+        <button data-goto="linkup">其他联机方式</button>
+      </div>
+      <div class="head-row" style="margin-top:12px">
         <div class="grow">
-          <h1>自研联机 · 直连星空</h1>
+          <h1>联机 · 直连星空</h1>
           <p class="page-sub">开房拿到房间码，好友输入即可连上。局域网/已映射端口走直连优先，连不通自动回落到中继，跨省也能进；面板实时显示直连或中继模式与延迟。</p>
         </div>
         <div class="row" style="gap:8px;padding-top:6px" id="dHeadPills"></div>
@@ -190,7 +193,8 @@ function renderShell() {
 }
 
 function bind() {
-  root.querySelector('[data-back]').addEventListener('click', () => ctxRef.goBack());
+  const toLinkup = root.querySelector('[data-goto="linkup"]');
+  if (toLinkup) toLinkup.addEventListener('click', () => ctxRef.navigate('linkup'));
 
   root.querySelectorAll('#dTabs button').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));

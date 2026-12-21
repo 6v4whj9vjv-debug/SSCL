@@ -123,8 +123,12 @@ function renderGrid() {
   state.view = 'grid';
   viewportEl.innerHTML = `
     <div class="page-head">
-      <h1>其他联机方式</h1>
-      <p class="page-sub">直连星空（自研）在左侧「联机 → 直连星空」；以下是需要第三方节点或工具的备选方案。</p>
+      <div class="mode-tabs">
+        <button data-goto="direct">直连星空（自研）</button>
+        <button class="active">其他联机方式</button>
+      </div>
+      <h1 style="margin-top:12px">联机 · 其他方式</h1>
+      <p class="page-sub">直连星空（自研）在「联机」页；这里是需要第三方节点或工具的备选方案。</p>
     </div>
     <div class="linkup-grid">
       ${cards
@@ -149,12 +153,14 @@ function renderGrid() {
       if (method === 'terracotta') openTerracotta();
     });
   });
+  const toDirect = viewportEl.querySelector('[data-goto="direct"]');
+  if (toDirect) toDirect.addEventListener('click', () => navCtx && navCtx.navigate('direct'));
 }
 
 function detailHead(key) {
   return `<div class="detail-head">
     <div class="grow">
-      <button class="back-link" data-back>${icon('chevronLeft', 'style="width:13px;height:13px;display:inline-block;vertical-align:-2px"')} 返回联机方式</button>
+      <button class="back-link" data-back>${icon('chevronLeft', 'style="width:13px;height:13px;display:inline-block;vertical-align:-2px"')} 返回方式列表</button>
       <h1 style="margin-top:10px">${esc(METHOD_META[key].title)}</h1>
       <p class="page-sub">${esc(METHOD_META[key].subtitle)}</p>
     </div>

@@ -787,8 +787,7 @@ body {
 .list-row .actions-gap { flex: 1 0 14px; }
 .danger-ghost { color: #ff9d9d !important; border-color: rgba(255, 138, 138, 0.24) !important; }
 
-/* 换页骨架：以前只有一行"加载中…"，整页空白会像白屏 */
-.page-skeleton { padding-top: 30px; max-width: 1140px; margin: 0 auto; }
+/* 换页骨架：以前只有一行"加载中…"，整页空白会像白屏 */.page-skeleton { padding-top: 30px; max-width: 1140px; margin: 0 auto; }
 .page-skeleton .sk-block {
   border-radius: 14px;
   background: linear-gradient(90deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.045));
@@ -802,4 +801,75 @@ body {
 @keyframes sk-wave {
   from { background-position: 120% 0; }
   to { background-position: -80% 0; }
+}
+
+/* --------------------------- 联机页签 / 目录提示条 --------------------------- */
+.mode-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+}
+.mode-tabs button {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+.mode-tabs button:hover { color: #fff; background: rgba(255, 255, 255, 0.06); }
+.mode-tabs button.active {
+  color: #fff;
+  background: linear-gradient(180deg, rgba(143, 125, 255, 0.3), rgba(110, 96, 220, 0.2));
+  box-shadow: inset 0 0 0 1px rgba(160, 145, 255, 0.28);
+}
+.hint-bar.compact { padding: 9px 12px; margin-top: 10px; align-items: center; }
+.hint-bar.compact .hint-text b { font-size: 12px; display: block; line-height: 1.7; }
+.hint-bar.compact .hint-text .text-xs { margin-top: 2px; }
+
+/* ------------------------------- 启动日志 ------------------------------- */
+.logs-layout {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 14px;
+  margin-top: 16px;
+  align-items: start;
+}
+.logs-list { padding: 8px; max-height: 620px; overflow: auto; }
+.logs-row {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  padding: 9px 10px;
+  cursor: pointer;
+}
+.logs-row.is-active {
+  border-color: rgba(143, 125, 255, 0.3);
+  background: rgba(143, 125, 255, 0.1);
+}
+.log-viewer {
+  margin: 0;
+  height: 560px;
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(4, 6, 12, 0.62);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.75;
+  color: #c8cfe6;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+@media (max-width: 1120px) {
+  .logs-layout { grid-template-columns: minmax(0, 1fr); }
+  .log-viewer { height: 420px; }
 }

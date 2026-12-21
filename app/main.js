@@ -203,6 +203,8 @@ app.on('window-all-closed', () => {
   linkup.dispose();
   directnet.dispose();
   relay.dispose();
+  // 关窗口后别把 java 留在后台占内存：整棵进程树一起结束
+  launcher.stopAll();
   if (process.platform !== 'darwin') app.quit();
 });
 
@@ -210,6 +212,7 @@ app.on('before-quit', () => {
   linkup.dispose();
   directnet.dispose();
   relay.dispose();
+  launcher.stopAll();
   // 未勾选"记住账号"时退出即清空令牌
   if (getStore().get('auth.remember') === false) clearSession();
 });
@@ -268,6 +271,47 @@ function logsDir() {
   const dir = path.join(gameDir(), 'logs');
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+// 启动器自己的日志集中放在数据目录里，一次启动一个文件，启动器阶段 + 游戏 stdout 都在同一条时间线上
+function sessionsDir() {
+  const dir = path.join(DATA_ROOT, 'logs', 'sessions');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function stamp() {
+  const now = new Date();
+  const pad = (n, w = 2) => String(n).padStart(w, '0');
+  return `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}`;
+}
+
+function sessionFileName(versionId) {
+  const safeId = String(versionId).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const day = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  return `session-${day}-${safeId}.log`;
+}
+
+// 让"切到后台不暂停"可选，并且永远先备份玩家的 options.txt
+function patchPauseOnLostFocus(gameRoot, enabled) {
+  if (!enabled) return { changed: false, reason: 'disabled' };
+  const file = path.join(gameRoot, 'options.txt');
+  try {
+    if (!fs.existsSync(file)) return { changed: false, reason: 'no-options' };
+    const raw = fs.readFileSync(file, 'utf8');
+    if (/^pauseOnLostFocus:false\s*$/m.test(raw)) return { changed: false, reason: 'already-off' };
+    const backup = `${file}.sscl-backup`;
+    if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
+    const next = /^pauseOnLostFocus:/m.test(raw)
+      ? raw.replace(/^pauseOnLostFocus:.*$/m, 'pauseOnLostFocus:false')
+      : `${raw.replace(/\s*$/, '')}\npauseOnLostFocus:false\n`;
+    fs.writeFileSync(file, next, 'utf8');
+    return { changed: true, backup };
+  } catch (err) {
+    return { changed: false, reason: err.message };
+  }
 }
 
 // 当前生效的模组目录（隔离实例走 versions/<id>/mods），联机时用于比对模组清单
@@ -621,10 +665,25 @@ const handlers = {
   'game:dirs': wrap(() => {
     const current = gameDir();
     const prev = getStore().get('gameDirPrev') || '';
+    const lastVersionId = getStore().get('lastVersionId') || '';
     const info = (dir) => {
       if (!dir) return null;
       const root = resolveGameRoot(dir);
-      return { path: root, count: versionCountOf(root), exists: fs.existsSync(root) };
+      const entry = { path: root, count: versionCountOf(root), exists: fs.existsSync(root) };
+      try {
+        entry.hasLast = Boolean(lastVersionId) && fs.existsSync(path.join(root, 'versions', lastVersionId));
+      } catch (_) {
+        entry.hasLast = false;
+      }
+      try {
+        entry.newest = fs
+          .readdirSync(path.join(root, 'versions'), { withFileTypes: true })
+          .filter((e) => e.isDirectory())
+          .reduce((acc, e) => Math.max(acc, fs.statSync(path.join(root, 'versions', e.name)).mtimeMs), 0);
+      } catch (_) {
+        entry.newest = 0;
+      }
+      return entry;
     };
     const others = [];
     for (const candidate of candidatesForGameDir()) {
@@ -635,11 +694,27 @@ const handlers = {
       const count = versionCountOf(root);
       if (count <= 0) continue;
       if (others.some((item) => path.resolve(item.path) === resolved)) continue;
-      others.push({ path: root, count });
+      others.push(info(root));
     }
     others.sort((a, b) => b.count - a.count);
     const previous = prev && fs.existsSync(prev) ? { path: prev, count: versionCountOf(prev) } : null;
-    return { current: info(current), previous, others };
+    // 首页建议：优先"上次玩的实例在那边"，其次"那边有刚装的更新实例"
+    const currentInfo = info(current);
+    const pool = [...others];
+    if (previous) pool.push({ ...info(previous.path), isPrev: true });
+    const suggest =
+      pool.find((item) => item.hasLast) ||
+      pool
+        .filter((item) => item.newest > (currentInfo.newest || 0) + 60000)
+        .sort((a, b) => b.newest - a.newest)[0] ||
+      null;
+    return {
+      current: currentInfo,
+      previous,
+      others,
+      suggest: suggest ? { path: suggest.path, count: suggest.count, hasLast: suggest.hasLast, isPrev: Boolean(suggest.isPrev) } : null,
+      autoNote: getStore().get('gameDirAutoNote') || '',
+    };
   }),
   // 切换前把"从哪来、到哪去、各有多少版本"一起返回，界面弹确认框用真实数据
   'game:dir-info': wrap(({ dir }) => {
@@ -973,14 +1048,14 @@ const handlers = {
       launchAccount.accessToken = tokens.accessToken;
       launchAccount.xuid = tokens.xuid || '';
     }
-    // 启动日志写到玩家能找到的地方：<游戏目录>/logs/sscl-<版本>-<时间>.log
-    const safeId = String(id).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
-    const logFile = path.join(logsDir(), `sscl-${safeId}-${Date.now()}.log`);
+    // 启动日志集中到数据目录：<数据目录>/logs/sessions/session-时间-版本.log
+    // 启动器自己的阶段 + 游戏 stdout/stderr 写同一个文件，时间线能对上
+    const logFile = path.join(sessionsDir(), sessionFileName(id));
     lastLogFile = logFile;
     let logError = '';
     const writeLog = (text) => {
       try {
-        fs.appendFileSync(logFile, `${text}\n`, 'utf8');
+        fs.appendFileSync(logFile, `[${stamp()}] ${text}\n`, 'utf8');
       } catch (err) {
         if (!logError) logError = err.message;
       }
@@ -1036,6 +1111,10 @@ const handlers = {
       if (/Created: /.test(line)) readyState.created += 1;
       if (readyState.session && readyState.sound && (readyState.atlas || readyState.created >= 4)) fireReady();
     };
+    // 玩家开了「切到后台不暂停」才动 options.txt，而且第一次改之前会备份
+    const pausePatch = patchPauseOnLostFocus(content.versionRoot(gameDir(), id), settings.pauseOnLostFocus === true);
+    if (pausePatch.changed) writeLog(`[options] 已写入 pauseOnLostFocus:false（备份 ${pausePatch.backup}）`);
+    else if (settings.pauseOnLostFocus) writeLog(`[options] 未修改 options.txt：${pausePatch.reason}`);
     const result = await launcher.launch(gameDir(), id, {
       settings,
       account: launchAccount,
@@ -1090,29 +1169,95 @@ const handlers = {
     });
     sendEvent({ type: 'notifications-changed' });
     sendEvent({ type: 'launch-started', versionId: id, pid: result.pid, logFile });
+    // 启动完不跟游戏抢前台：如果启动器这会儿还占着焦点，主动让出去
+    try {
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) mainWindow.blur();
+    } catch (_) {
+      /* ignore */
+    }
     return { ...result, logFile, logError };
   }),
+  // 日志集中在一处：数据目录下的 logs/sessions，一次启动一个文件
   'versions:log-path': wrap(({ id }) => {
-    if (!id) return { dir: logsDir(), file: lastLogFile };
+    const dir = sessionsDir();
+    if (!id) return { dir, file: lastLogFile };
     const safeId = String(id).replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40);
     let files = [];
     try {
       files = fs
-        .readdirSync(logsDir())
-        .filter((name) => name.startsWith(`sscl-${safeId}-`) && name.endsWith('.log'))
+        .readdirSync(dir)
+        .filter((name) => name.endsWith(`-${safeId}.log`))
         .map((name) => {
-          const full = path.join(logsDir(), name);
-          return { path: full, mtime: fs.statSync(full).mtimeMs, size: fs.statSync(full).size };
+          const full = path.join(dir, name);
+          const stat = fs.statSync(full);
+          return { path: full, mtime: stat.mtimeMs, size: stat.size };
         })
         .sort((a, b) => b.mtime - a.mtime);
     } catch (_) {
       files = [];
     }
-    if (files.length) return { dir: logsDir(), file: files[0].path, size: files[0].size };
-    return { dir: logsDir(), file: lastLogFile };
+    if (files.length) return { dir, file: files[0].path, size: files[0].size };
+    return { dir, file: lastLogFile };
+  }),
+  // 会话列表：按时间倒序，界面用来串时间线
+  'logs:sessions': wrap(() => {
+    const dir = sessionsDir();
+    let files = [];
+    try {
+      files = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith('session-') && name.endsWith('.log'))
+        .map((name) => {
+          const full = path.join(dir, name);
+          const stat = fs.statSync(full);
+          const match = name.match(/^session-(\d{8})-(\d{6})-(.+)\.log$/);
+          return {
+            path: full,
+            name,
+            size: stat.size,
+            mtime: stat.mtimeMs,
+            startedAt: match
+              ? new Date(
+                  Number(match[1].slice(0, 4)),
+                  Number(match[1].slice(4, 6)) - 1,
+                  Number(match[1].slice(6, 8)),
+                  Number(match[2].slice(0, 2)),
+                  Number(match[2].slice(2, 4)),
+                  Number(match[2].slice(4, 6)),
+                ).getTime()
+              : stat.mtimeMs,
+            versionId: match ? match[3].replace(/_/g, ' ') : name,
+          };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+    } catch (_) {
+      files = [];
+    }
+    return { dir, sessions: files.slice(0, 200), latest: lastLogFile };
+  }),
+  'logs:read': wrap(({ file, tail }) => {
+    const dir = sessionsDir();
+    const target = file && path.resolve(file).startsWith(path.resolve(dir)) ? file : lastLogFile;
+    if (!target || !fs.existsSync(target)) return { file: target || '', text: '（还没有启动日志）' };
+    const limit = Number(tail) > 0 ? Number(tail) : 400000;
+    const stat = fs.statSync(target);
+    const start = Math.max(0, stat.size - limit);
+    const fd = fs.openSync(target, 'r');
+    const buf = Buffer.alloc(stat.size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    fs.closeSync(fd);
+    return { file: target, size: stat.size, text: buf.toString('utf8') };
+  }),
+  'logs:reveal': wrap(({ file }) => {
+    if (file && fs.existsSync(file)) {
+      shell.showItemInFolder(file);
+      return { ok: true };
+    }
+    shell.openPath(sessionsDir());
+    return { ok: true };
   }),
   'logs:open': wrap(() => {
-    const dir = logsDir();
+    const dir = sessionsDir();
     shell.openPath(dir);
     return dir;
   }),

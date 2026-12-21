@@ -56,6 +56,13 @@ export async function mount(container, ctx) {
               </div>
               <button class="switch ${settings.launchAnimation === false ? '' : 'on'}" id="stLaunchFx"></button>
             </div>
+            <div class="cfg-row">
+              <div>
+                <div class="cfg-label">切到后台时游戏不暂停</div>
+                <div class="cfg-desc">会改写这个版本的 <span class="mono">options.txt</span> 里的 <span class="mono">pauseOnLostFocus</span>（首次修改前自动备份为 <span class="mono">options.txt.sscl-backup</span>）。关掉则完全不动你的设置，游戏仍按原版行为在失焦时暂停。</div>
+              </div>
+              <button class="switch ${settings.pauseOnLostFocus === true ? 'on' : ''}" id="stPause"></button>
+            </div>
           </div>
         </div>
 
@@ -133,6 +140,23 @@ export async function mount(container, ctx) {
       e.currentTarget.classList.toggle('on', on);
       settings = await call('settings:patch', { launchAnimation: on });
       toast(on ? '启动过渡动画已开启' : '启动过渡动画已关闭', 'ok', 2000);
+    });
+    $('#stPause', container).addEventListener('click', async (e) => {
+      const on = !e.currentTarget.classList.contains('on');
+      if (on) {
+        const yes = await confirmDialog({
+          title: '改写 options.txt',
+          message:
+            '开启后，每次启动会把该版本的 options.txt 里 pauseOnLostFocus 改成 false，这样切到后台（比如开截图工具）游戏不会自动暂停。\n\n' +
+            '首次修改前会备份成 options.txt.sscl-backup，关掉这个开关也不会自动还原。\n\n' +
+            '如果你更希望保留原版行为（失焦暂停，防止挂机掉状态），点取消即可。',
+          confirmText: '开启并改写',
+        });
+        if (!yes) return;
+      }
+      e.currentTarget.classList.toggle('on', on);
+      settings = await call('settings:patch', { pauseOnLostFocus: on });
+      toast(on ? '已开启：启动时把 pauseOnLostFocus 改成 false' : '已关闭：不再改动 options.txt', 'ok', 3200);
     });
 
     $('#stDirSwitch', container).addEventListener('click', async () => {

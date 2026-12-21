@@ -83,6 +83,22 @@ function detectGameDir() {
   return resolveGameRoot(candidates[0]);
 }
 
+// 默认目录对齐：只在"上次玩的实例确实在另一个目录里"时才换，避免两个目录互相抢。
+// 单纯"另一个目录里有个更新的文件夹"只作为界面提示，不自动切。
+function alignToRecentVersion(currentDir, lastVersionId) {
+  if (!lastVersionId) return '';
+  const current = path.resolve(currentDir || '');
+  if (fs.existsSync(path.join(current, 'versions', lastVersionId))) return '';
+  for (const dir of candidatesForGameDir()) {
+    const root = resolveGameRoot(dir);
+    const resolved = path.resolve(root);
+    if (resolved === current) continue;
+    if (versionsCount(root) <= 0) continue;
+    if (fs.existsSync(path.join(resolved, 'versions', lastVersionId))) return resolved;
+  }
+  return '';
+}
+
 // 默认更新源：本项目自己的 GitHub Releases
 const DEFAULT_UPDATE_SOURCE = 'https://github.com/6v4whj9vjv-debug/SSCL';
 
@@ -91,6 +107,8 @@ const defaults = () => ({
   gameDirPicked: false,
   // 上一次用过的游戏目录：切错了能一键回来，避免"一键把自己的东西变没了"
   gameDirPrev: '',
+  // 自动对齐目录时留下的一句话，第一次进首页提示玩家（可一键恢复）
+  gameDirAutoNote: '',
   javaPath: '',
   memory: { min: 1024, max: 4096 },
   memoryAuto: false,
@@ -106,6 +124,8 @@ const defaults = () => ({
   bgIntensity: 1,
   splash: true,
   launchAnimation: true,
+  // 切到后台不暂停：默认关闭，不擅自改玩家的 options.txt
+  pauseOnLostFocus: false,
   acrylic: true,
   closeToTray: false,
   linkup: {
@@ -181,6 +201,17 @@ class Store {
         const detected = detectGameDir();
         if (detected && path.resolve(detected) !== path.resolve(saved)) {
           merged.gameDir = detected;
+          merged.gameDirPrev = saved || merged.gameDirPrev;
+          this.needsSave = true;
+        }
+      } else {
+        // 目录里已经有版本，但玩家最近装/玩的实例在另一个目录：默认对齐到那个目录，
+        // 同时把原来的目录记进 gameDirPrev，一键就能切回来（不再"默认开成别的整合包"）
+        const aligned = alignToRecentVersion(merged.gameDir, merged.lastVersionId);
+        if (aligned && path.resolve(aligned) !== path.resolve(merged.gameDir)) {
+          merged.gameDirPrev = merged.gameDir;
+          merged.gameDir = aligned;
+          merged.gameDirAutoNote = `已按你最近的实例把游戏目录切到 ${aligned}，原目录已记住，可以一键恢复`;
           this.needsSave = true;
         }
       }
@@ -191,6 +222,11 @@ class Store {
         merged.gameDir = normalized;
         this.needsSave = true;
       }
+    }
+    // 自动对齐的提示只在"当前目录确实是它写的那一个"时才保留，避免过期文案一直挂着
+    if (merged.gameDirAutoNote && !String(merged.gameDirAutoNote).includes(merged.gameDir)) {
+      merged.gameDirAutoNote = '';
+      this.needsSave = true;
     }
     return merged;
   }

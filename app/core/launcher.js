@@ -645,10 +645,24 @@ function runningIds() {
   return status().map((item) => item.id);
 }
 
+// 启动器退出时把所有游戏进程树一起收掉：不然关掉窗口后 java 会留在后台占内存
+function stopAll() {
+  const ids = Array.from(running.keys());
+  const results = ids.map((id) => {
+    try {
+      return { id, stopped: stop(id) };
+    } catch (_) {
+      return { id, stopped: false };
+    }
+  });
+  return results;
+}
+
 module.exports = {
   launch,
   buildLaunch,
   stop,
+  stopAll,
   status,
   runningIds,
   listGameProcesses,
