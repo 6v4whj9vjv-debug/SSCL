@@ -432,8 +432,16 @@ async function pickJava(requiredMajor, preferred) {
   return { java: best, fallback, required };
 }
 
-async function launch(gameDir, versionId, { settings, account, onLog, onExit, onStage, javaPath, quickPlay, detached = false }) {
+async function launch(gameDir, versionId, { settings, account, onLog, onExit, onStage, javaPath, quickPlay, detached = false, strictMissing = false }) {
   const built = buildLaunch(gameDir, versionId, { settings, account, quickPlay });
+  // CLI 等脚本场景：缺依赖不要警告后硬启（JVM 只会抛 ClassNotFound 且退出码难读），直接拒绝并说明缺什么
+  if (strictMissing && built.missing.length) {
+    const sample = built.missing.slice(0, 8).join(', ');
+    throw new Error(
+      `缺少 ${built.missing.length} 个依赖文件，无法启动：${sample}${built.missing.length > 8 ? ' …' : ''}。` +
+        `可运行 node cli.js repair ${versionId} 补全；若目录不对请检查 --game-dir`,
+    );
+  }
   const stage = (id, text, detail) => onStage && onStage({ stage: id, text, detail: detail || '' });
   const required = built.javaRequired;
   const preferred = javaPath || (settings && settings.javaPath) || '';
@@ -563,14 +571,19 @@ function listGameProcesses(gameDir) {
     if (process.platform !== 'win32' || !gameDir) return resolve([]);
     const key = path.resolve(gameDir).toLowerCase();
     if (externalCache.key === key && Date.now() - externalCache.at < EXTERNAL_TTL) {
-      return resolve(externalCache.list);
+      // 缓存里可能包含刚被 kill / 自己退出的进程：先按 PID 存活过滤，kill 后 status / logs --follow 能立刻感知
+      const cached = externalCache.list || [];
+      const alive = cached.filter((item) => isAlive(Number(item.pid)));
+      if (alive.length !== cached.length) externalCache = { ...externalCache, list: alive };
+      return resolve(alive);
     }
     // 命令行里不要出现双引号：execFile 会二次转义，PowerShell 收到 \" 会直接语法报错
     const script =
       "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" +
       "$ErrorActionPreference='SilentlyContinue';" +
       "$list = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'java.exe' -or $_.Name -eq 'javaw.exe' };" +
-      "@($list) | Select-Object ProcessId,CommandLine,CreationDate | ConvertTo-Json -Compress";
+      "$titles=@{}; Get-Process -Name java,javaw -ErrorAction SilentlyContinue | ForEach-Object { $titles[[int]$_.Id] = [string]$_.MainWindowTitle };" +
+      "@($list) | Select-Object ProcessId,CommandLine,CreationDate,@{Name='WindowTitle';Expression={ $titles[[int]$_.ProcessId] }} | ConvertTo-Json -Compress";
     // 用 -EncodedCommand 传脚本：避免参数里的引号/花括号被 Windows 命令行二次转义
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
     execFile(
@@ -604,6 +617,10 @@ function listGameProcesses(gameDir) {
             gameDir: dir,
             startedAt: parseCimDate(item.CreationDate),
             isolated: abs !== root,
+            save: parseArg(cmd, 'quickPlaySingleplayer'),
+            windowTitle: String(item.WindowTitle || ''),
+            // 是否由 SSCL（GUI 或 CLI）启动：buildLaunch 会加 -Dminecraft.launcher.brand=SSCL
+            sscl: /-Dminecraft\.launcher\.brand=SSCL(?:\s|$)/.test(cmd),
           });
         }
         externalCache = { at: Date.now(), key, list };

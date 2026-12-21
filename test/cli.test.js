@@ -46,10 +46,11 @@ test('CLI --version 与顶层帮助包含版本号和全部命令', () => {
 
     const help = runCli([], { dataDir });
     assert.equal(help.status, 0);
-    for (const text of ['list', 'launch', 'install', 'loader', 'doctor', 'repair', 'java', 'logs', 'config', '--wait', '--quick-play', '--game-dir']) {
+    for (const text of ['list', 'launch', 'install', 'loader', 'doctor', 'repair', 'java', 'logs', 'config', 'status', 'kill', '--wait', '--quick-play', '--game-dir', '--restart', '--width', '--height']) {
       assert.ok(help.stdout.includes(text), `顶层帮助缺少 ${text}`);
     }
     assert.match(help.stdout, /--wait\s+前台运行并实时输出日志直到游戏退出/);
+    assert.ok(help.stdout.includes('config set gameDir'));
   } finally {
     rmrf(dataDir);
   }
@@ -59,15 +60,17 @@ test('每个命令的 --help 都可用且列出自己的选项（不再只返回
   const dataDir = makeTempDir();
   try {
     const cases = {
-      launch: ['--wait', '--quick-play', '--no-quick-play', '--memory', '--java', '--game-dir'],
-      list: ['--json', '--game-dir'],
+      launch: ['--wait', '--quick-play', '--no-quick-play', '--memory', '--java', '--game-dir', '--width', '--height', '--restart', 'strictMissing'],
+      list: ['--json', '--game-dir', '正在列的是'],
       install: ['--source', '--concurrency', '--game-dir'],
       loader: ['--mc', '--loader-version', '--java', '--game-dir'],
       doctor: ['--java', '--memory', '--game-dir'],
       repair: ['--game-dir'],
       java: ['用法：node cli.js java'],
-      logs: ['用法：node cli.js logs'],
-      config: ['--json', '--game-dir'],
+      status: ['--json', '--game-dir', '窗口标题'],
+      kill: ['--pid', '--all', '--game-dir'],
+      logs: ['用法：node cli.js logs', '--follow', '--filter', '--lines', '--list'],
+      config: ['--json', '--game-dir', 'config set gameDir'],
     };
     for (const [command, keywords] of Object.entries(cases)) {
       for (const argv of [[command, '--help'], ['help', command]]) {
@@ -125,8 +128,14 @@ test('config / list：与 GUI 同一套配置与目录规则，能看清当前�
     assert.equal(byId.get('1.19.4').javaRequired, 17);
 
     const listText = runCli(['list'], { dataDir: fx.dataDir });
-    assert.match(listText.stdout, /游戏目录: .*\\\.minecraft/);
+    assert.match(listText.stdout, /正在列的是: .*\\\.minecraft/);
+    assert.match(listText.stdout, /配置里玩家选定的目录/);
+    assert.match(listText.stdout, /config set gameDir/);
     assert.ok(listText.stdout.includes('1.21.1'));
+
+    const explicitList = runCli(['list', '--game-dir', fx.pkgDir], { dataDir: fx.dataDir });
+    assert.match(explicitList.stdout, /正在列的是: .*\\\.minecraft（命令行 --game-dir）/);
+    assert.ok(!explicitList.stdout.includes('本次没有带 --game-dir'));
 
     // 换一个只有 1 个版本的目录：--game-dir 覆盖一切
     const otherPkg = path.join(fx.tmp, '另一个整合包');
@@ -217,17 +226,27 @@ test('CLI launch 端到端：默认后台脱离终端并自动进最近存档；
     const dataDir1 = path.join(tmp, 'data1');
     fs.mkdirSync(dataDir1, { recursive: true });
 
-    const detached = runCli(['launch', 'sleepy', '--game-dir', pkgDir, '--java', jdk.java, '--memory', '256'], {
+    const detached = runCli(['launch', 'sleepy', '--game-dir', pkgDir, '--java', jdk.java, '--memory', '256', '--width', '1080', '--height', '606'], {
       dataDir: dataDir1,
       timeout: 20000,
     });
     assert.equal(detached.status, 0, `后台启动失败: ${detached.stderr}`);
     assert.match(detached.stdout, /quickPlay: 直接进入最近存档「NewWorld」/);
+    assert.match(detached.stdout, /窗口: 1080×606/);
     assert.match(detached.stdout, /已在后台启动 sleepy（PID \d+）/);
+    assert.match(detached.stdout, /已记住游戏目录: /);
     assert.ok(detached.elapsedMs < 4000, `不应等游戏退出（耗时 ${detached.elapsedMs}ms）`);
     const pidMatch = detached.stdout.match(/（PID (\d+)）/);
     assert.ok(pidMatch, '应输出 PID');
     const pid = Number(pidMatch[1]);
+    // 显式 --game-dir 成功后自动记到配置，下次不用再带
+    const persisted = JSON.parse(fs.readFileSync(path.join(dataDir1, 'sscl.json'), 'utf8'));
+    assert.equal(path.resolve(persisted.gameDir), path.resolve(gameRoot));
+    assert.equal(persisted.gameDirPicked, true);
+    assert.ok(persisted.gameDirPickedAt > 0);
+    const cfgAfter = JSON.parse(runCli(['config', '--json'], { dataDir: dataDir1 }).stdout);
+    assert.equal(path.resolve(cfgAfter.gameDir), path.resolve(gameRoot));
+    assert.match(cfgAfter.gameDirSourceLabel, /配置里玩家选定的目录/);
 
     // CLI 已退出，Java 仍在睡眠中；它启动时把收到的参数写进 marker.txt
     const marker = path.join(gameRoot, 'marker.txt');
@@ -239,6 +258,9 @@ test('CLI launch 端到端：默认后台脱离终端并自动进最近存档；
     const argsFromGame = fs.readFileSync(marker, 'utf8').split(/\r?\n/);
     assert.ok(argsFromGame.includes('--quickPlaySingleplayer'), `游戏未收到 quickPlay 参数: ${argsFromGame.join(' ')}`);
     assert.equal(argsFromGame[argsFromGame.indexOf('--quickPlaySingleplayer') + 1], 'NewWorld');
+    assert.ok(argsFromGame.includes('--width'), `游戏未收到窗口宽度参数: ${argsFromGame.join(' ')}`);
+    assert.equal(argsFromGame[argsFromGame.indexOf('--width') + 1], '1080');
+    assert.equal(argsFromGame[argsFromGame.indexOf('--height') + 1], '606');
 
     // 清理睡眠中的 Java
     if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
@@ -269,6 +291,9 @@ test('CLI launch 端到端：默认后台脱离终端并自动进最近存档；
     assert.ok(waited.elapsedMs >= 3500, `--wait 应等游戏退出（耗时 ${waited.elapsedMs}ms）`);
     const waitedArgs = fs.readFileSync(path.join(gameRoot2, 'marker.txt'), 'utf8').split(/\r?\n/);
     assert.ok(!waitedArgs.includes('--quickPlaySingleplayer'), '--no-quick-play 不应把 quickPlay 传给游戏');
+    // CLI 不传 --width/--height 时默认 1280×800（config.window 未设置）
+    assert.equal(waitedArgs[waitedArgs.indexOf('--width') + 1], '1280');
+    assert.equal(waitedArgs[waitedArgs.indexOf('--height') + 1], '800');
     // CLI 日志文件写入了启动信息
     const cliLogs = fs.readdirSync(path.join(dataDir2, 'logs', 'cli'));
     assert.ok(cliLogs.some((name) => name.startsWith('sscl-cli-sleepy-')));

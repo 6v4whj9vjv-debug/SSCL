@@ -2,7 +2,7 @@
 
 一个干净、无广告的 Minecraft 启动器：版本管理、整合包、模组/资源包/光影/地图下载、联机大厅、一键安装包，全部内置，不塞推广位。
 
-- 当前版本：**0.1.5**
+- 当前版本：**0.1.6**
 - 平台：Windows 10/11（x64）
 - 协议：[MIT](LICENSE)
 
@@ -82,23 +82,52 @@ npm run build:offline  # 生成一键包（需要本机已有可用的 .minecraf
 
 ## 命令行（CLI）
 
-`cli.js` 与 GUI 共用同一套配置（`<数据目录>\sscl.json`）、游戏目录解析（`app/core/gamedir.js`）和快速进档规则（`app/core/quickplay.js`），适合脚本 / 排障 / 不想开窗口时启动游戏。每个命令都支持 `--help`：
+`cli.js` 与 GUI 共用同一套配置（`<数据目录>\sscl.json`）、游戏目录解析（`app/core/gamedir.js`）和快速进档规则（`app/core/quickplay.js`），适合脚本 / 排障 / 调模组 / 不想开窗口时启动游戏。每个命令都支持 `--help`。
+
+### 调模组三轮循环（Quickstart）
+
+改代码 → 构建并拷 jar → 一键后台启动进指定存档与世界 → 看日志 / 截图 → 结束游戏：
+
+```powershell
+# 1) 改完 mod 后编译，把 jar 拷进该版本实际读取的 mods 目录（版本隔离实例：.minecraft\versions\<版本>\mods；共用实例：.minecraft\mods）
+gradlew build; Copy-Item build\libs\*.jar "D:\我的世界\我的世界启动器\.minecraft\mods\" -Force   # 若为版本隔离实例，换成 ...\.minecraft\versions\<版本>\mods\
+# 2) 后台启动并直接进入指定存档（窗口对齐 PCL2 的 1080×606；--game-dir 成功启动后会自动记住，下次可省略）
+node cli.js launch neoforge-21.1.268 --game-dir "D:\我的世界\我的世界启动器\.minecraft" --quick-play "新的世界" --width 1080 --height 606
+# 3) 调试：看关键日志 / 列出进程 / 改完重启 / 结束
+node cli.js logs --follow          # 持续跟踪 latest.log 的 ERROR / 加载失败 / STAGE 等关键行；游戏退出后自动结束
+node cli.js status                 # 正在运行的游戏 PID、窗口标题、存活时间、存档
+node cli.js launch neoforge-21.1.268 --restart   # 同实例或同存档已在运行时，先结束旧进程再启动
+node cli.js kill                   # 结束当前游戏目录下运行中的游戏（或 kill <版本id> / --all）
+```
+
+### 常用命令
 
 ```powershell
 node cli.js config                      # 先看当前生效的数据目录 / 配置文件 / 游戏目录及其来源
-node cli.js list                        # 列出当前游戏目录里的版本
+node cli.js config set gameDir "D:\我的世界\我的世界启动器\.minecraft"   # 保存游戏目录，以后不用再带 --game-dir
+node cli.js list                        # 列出当前游戏目录里的版本（会标明「正在列的是: <实际生效目录>」）
 node cli.js list --game-dir "D:\我的世界\我的世界启动器"
 node cli.js launch 1.21.1               # 后台启动并立即返回，默认与 GUI 一样直接进最近存档
 node cli.js launch 1.21.1 --wait        # 前台运行、实时输出日志，直到游戏退出并返回退出码
 node cli.js launch 1.21.1 --quick-play "新的世界"   # 指定存档；存档不存在会列出可选存档
 node cli.js launch 1.21.1 --no-quick-play            # 这次停在主菜单
+node cli.js launch 1.21.1 --restart                  # 同实例/同存档已在运行时先结束旧进程再启动
+node cli.js launch 1.21.1 --width 1080 --height 606  # 直接指定游戏窗口像素尺寸（320–10000）
 node cli.js launch 1.21.1 --memory 4096 --java "C:\Program Files\Java\jdk-21\bin\java.exe"
+node cli.js status [--json]             # 列出 SSCL 启动的游戏：PID / 窗口标题 / 存活时间 / 存档 / 日志路径
+node cli.js kill [版本id|--pid N|--all]  # 结束正在运行的游戏
+node cli.js logs [版本id]                # 查看 latest.log 的关键行（--filter all 看全部，--filter 正则 自定义）
+node cli.js logs --follow                # 持续跟踪追加的关键行；游戏退出后自动停止
+node cli.js logs --list                  # 列出所有找到的 latest.log 及大小/修改时间
 node cli.js doctor 1.21.1               # 检查依赖与 Java 版本
 ```
 
-- `--game-dir` 可写在任意命令后，临时覆盖配置（不改 `sscl.json`），同样会自动下钻到含 `versions` 的 `.minecraft`。
-- 不带 `--wait` 时游戏进程脱离终端，关掉终端游戏也不会退出；日志在 `<数据目录>\logs\cli`。
-- `launch` 遇到缺少版本、存档不存在、版本不支持 quickPlay（1.20 以下）等情况会给出中文原因与下一步提示。
+- `--game-dir` 可写在任意命令后，临时覆盖配置并自动下钻到含 `versions` 的 `.minecraft`。`launch` **成功启动后会把这次 `--game-dir` 保存到 `sscl.json`**（与 GUI 手选目录同一语义），下次 `list` / `launch` / `status` 不用再输入；只想临时看某个目录可用 `list --game-dir`，不会改写配置。
+- 不带 `--wait` 时游戏进程脱离终端，关掉终端游戏也不会退出；CLI 启动记录在 `<数据目录>\logs\cli`（含完整启动命令行），本次运行账本在 `<数据目录>\cli-runs.json`。游戏自身日志在实例或游戏目录的 `logs\latest.log`。
+- **互斥**：`launch` 前会检查系统里正在运行的游戏进程。同一实例（同版本同工作目录）或同一存档已在运行时拒绝启动，提示已在运行的 PID / 版本 / 存档 / 已运行时长；加 `--restart` 会先结束冲突进程再启动，或用 `kill`。
+- `--width` / `--height` 直接作为像素传给游戏（不做 GUI 的 DPI 缩放），方便与 PCL2 等启动器保持截图尺寸一致；不传时读配置 `window.width/height`，默认 1280×800。
+- `logs` 默认只显示关键行（ERROR / 异常堆栈 / 加载失败 / STAGE / 崩溃等）并去掉 ANSI 颜色码，默认最多 80 行；`--lines N` 调整行数，`--filter all` 看全部，`--filter "ERROR|WARN"` 自定义正则。`--follow` 在游戏退出日志静止后会自动结束，不会一直占着终端。
+- 失败场景（版本不存在、缺 Java、缺依赖、存档不存在、参数非法、已被占用等）退出码为 1，原因和下一步命令输出到 stderr；成功为 0。
 - 打包进安装版 / 绿色版的 `resources\app.asar\cli.js` 可通过 `$env:ELECTRON_RUN_AS_NODE=1; & "D:\SSCL\SSCL.exe" "D:\SSCL\resources\app.asar\cli.js" config` 运行（开发仓库里直接 `node cli.js`）。
 
 ## 常见问题

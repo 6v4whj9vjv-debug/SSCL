@@ -52,7 +52,16 @@ function writeFakeVersion(gameDir, { id = '1.21.1', mcVersion = '1.21.1', mainCl
     assets: 'test',
     javaVersion: { majorVersion: requiredJavaFor(mcVersion) },
     arguments: {
-      game: ['--version', '${version_name}', '--gameDir', '${game_directory}'],
+      game: [
+        '--version',
+        '${version_name}',
+        '--gameDir',
+        '${game_directory}',
+        {
+          rules: [{ action: 'allow', features: { has_custom_resolution: true } }],
+          value: ['--width', '${resolution_width}', '--height', '${resolution_height}'],
+        },
+      ],
       jvm: [],
     },
     libraries: [],
@@ -130,7 +139,8 @@ function findJdk21() {
 }
 
 const SLEEPY_SOURCE = [
-  'public class Sleepy {',
+  'package net.minecraft.client.main;',
+  'public class Main {',
   '  public static void main(String[] args) throws Exception {',
   '    String marker = System.getProperty("sscl.marker", "");',
   '    if (!marker.isEmpty()) {',
@@ -141,33 +151,45 @@ const SLEEPY_SOURCE = [
   '}',
 ].join('\n');
 
-// 编译 Sleepy.class 并放进 versions/sleepy/sleepy.jar（客户端 jar），返回版本 id
-function writeSleepyVersion(gameDir, jdk) {
+// 编译 net.minecraft.client.main.Main.class（放在 versions/<id>/<id>.jar 里）并返回版本目录。
+// 主类必须带 net.minecraft.client.main.Main，launcher.listGameProcesses 才会把它识别成 Minecraft 游戏进程。
+function writeSleepyVersion(gameDir, jdk, { id = 'sleepy', sleepMs = 4000 } = {}) {
   const work = makeTempDir('sscl-java-');
-  const src = path.join(work, 'Sleepy.java');
+  const srcDir = path.join(work, 'src', 'net', 'minecraft', 'client', 'main');
+  const src = path.join(srcDir, 'Main.java');
   const classes = path.join(work, 'classes');
+  fs.mkdirSync(srcDir, { recursive: true });
   fs.mkdirSync(classes, { recursive: true });
   fs.writeFileSync(src, SLEEPY_SOURCE, 'utf8');
   try {
     execFileSync(jdk.javac, ['-encoding', 'UTF-8', '-d', classes, src], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     const dir = writeFakeVersion(gameDir, {
-      id: 'sleepy',
+      id,
       mcVersion: '1.21.1',
-      mainClass: 'Sleepy',
+      mainClass: 'net.minecraft.client.main.Main',
       json: {
         arguments: {
-          game: ['--version', '${version_name}', '--gameDir', '${game_directory}'],
+          game: [
+            '--version',
+            '${version_name}',
+            '--gameDir',
+            '${game_directory}',
+            {
+              rules: [{ action: 'allow', features: { has_custom_resolution: true } }],
+              value: ['--width', '${resolution_width}', '--height', '${resolution_height}'],
+            },
+          ],
           jvm: [
             '-Dsscl.marker=${game_directory}/marker.txt',
-            '-Dsscl.sleep=4000',
+            `-Dsscl.sleep=${Number(sleepMs) || 4000}`,
           ],
         },
       },
     });
     const AdmZip = require('adm-zip');
     const zip = new AdmZip();
-    zip.addLocalFile(path.join(classes, 'Sleepy.class'), '', 'Sleepy.class');
-    zip.writeZip(path.join(dir, 'sleepy.jar'));
+    zip.addLocalFile(path.join(classes, 'net', 'minecraft', 'client', 'main', 'Main.class'), 'net/minecraft/client/main', 'Main.class');
+    zip.writeZip(path.join(dir, `${id}.jar`));
     return dir;
   } finally {
     rmrf(work);

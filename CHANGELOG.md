@@ -2,6 +2,31 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。所有日期为本地时间。
 
+## [0.1.6] - 2026-12-21
+
+这一版按另一轮 CLI 调试实测的 8 条建议逐条落地：启动目录会被记住，重复启动有互斥保护，新增 `status` / `kill` / `logs` 子命令与窗口尺寸参数，并补上 README 调试循环与回归测试。
+
+### 新增
+
+- **`--game-dir` 自动记住与 `config set gameDir`**：`launch` 显式带过 `--game-dir` 且成功启动后，会把解析出的 `.minecraft` 保存进 `sscl.json`（与 GUI 手动选目录同一语义，写入 `gameDirPicked` / `gameDirPickedAt`），下次 `list` / `launch` / `status` 不用再输入。也可直接执行 `node cli.js config set gameDir <目录>` 保存；校验目录存在，非法输入不改写配置。`list --game-dir` 仅本次预览，仍不会改写配置。
+- **同实例 / 同存档互斥与 `--restart`**：`launch` 前结合系统进程扫描（`launcher.listGameProcesses`）与 CLI 启动账本 `<数据目录>\cli-runs.json`（新增 `app/core/clirun.js`）检查正在运行的游戏。同一实例（同版本、同一实际工作目录）或同一存档（同一工作目录下 quickPlay 目标相同）已在运行时拒绝启动，stderr 给出 PID / 版本 / 存档 / 已运行时长 / 窗口标题，并提示 `--restart` 或 `kill`。加 `--restart` 会先结束冲突进程（`taskkill /T /F`）并等待其退出，再启动新进程。
+- **`node cli.js status [--json]`**：列出正在运行的游戏 PID、版本、窗口标题、存活时间、存档、来源（SSCL CLI / SSCL 界面 / 其它启动器）、账号、CLI 日志与游戏 `latest.log` 路径；`--json` 输出同字段数组。
+- **`node cli.js kill [版本id|--pid N|--all]`**：结束当前游戏目录下由 SSCL 或其它启动器运行的游戏进程；不带参数且只有一个进程时直接结束，多个进程时提示 `--all` 或指定版本 / `--pid`。成功后同步清理账本记录。
+- **`node cli.js logs [版本id] [--follow]`**：查看 `latest.log` 并默认过滤关键行（ERROR / 异常堆栈 / 加载失败 / STAGE / WARN / 崩溃等），去掉 ANSI 颜色码；支持 `--filter key|all|正则`、`--lines N`（1–100000，默认 80）、`--list`（列出所有 `latest.log` 及大小/修改时间）。`--follow` 持续跟踪追加的关键行，游戏退出或日志静止后自动结束，不会一直占着终端。新增 `app/core/logtail.js`（末尾读取、增量跟踪、日志轮转识别）。
+- **窗口尺寸 `--width` / `--height`**：`launch` 接受 320–10000 的像素值并直接传给游戏（不做 GUI 的 DPI 缩放），便于对齐 PCL2 的 1080×606 等截图尺寸；不传时读配置 `window.width/height`，默认 1280×800。启动输出会打印实际窗口尺寸。
+- **`list` 目录提示**：输出第一行改为「正在列的是: <实际生效的游戏目录>（来源：配置里玩家选定的目录 / 命令行 --game-dir / 自动探测）」，并提示配置文件位置；本次没带 `--game-dir` 时结尾提醒当前列的是配置/自动探测目录，并给出 `config set gameDir` 与 `--game-dir` 用法。
+- **失败场景退出码与信息**：版本不存在、缺 Java、缺依赖（`strictMissing` 列出缺失文件并提示 `node cli.js repair <版本>`）、存档不存在、非法参数、已在运行等均返回退出码 1，中文原因写到 stderr；成功返回 0。CLI 启动日志会记录完整启动命令（Java 路径 + 全部参数）。
+- **README 调试循环 Quickstart**：命令行章节顶部加入「改代码 → 构建并拷 jar → `node cli.js launch <ver> --game-dir ... --quick-play <存档> --width 1080 --height 606` → `logs --follow` / `status` / `--restart` / `kill`」三轮循环示例与常用命令清单；`docs/项目结构.md` 补充 `clirun.js`、`logtail.js` 与 `cli-ops.test.js`。
+
+### 修复
+
+- **重复启动双开导致存档被锁**：之前同一实例或同一存档可直接再启动一份；现在启动前互斥检查生效，并可用 `--restart` 一键重启。
+- **`status` / `logs --follow` 感知不到刚被 `kill` 的进程**：`launcher.listGameProcesses` 命中 4 秒缓存时现在会按 PID 存活过滤并回写缓存，`kill` 后状态立即可见。
+- **`logs --list` 实例标签**：共用游戏目录的日志优先标记为 `[共享目录]`，版本隔离日志标记为 `[版本id]`；显式 `logs <版本id>` 读取 `versions/<id>/logs/latest.log` 并标注「指定的版本」。
+- **`config set gameDir` 参数解析**：修正子命令位置参数下标（之前把 `set` 当成配置项名导致「不支持的配置项: set」）。
+- **`--help` 覆盖**：`list` 帮助补充「正在列的是」目录来源说明；所有新命令与参数均有独立帮助、说明与示例。
+- **测试**：新增 `test/cli-ops.test.js`（6 个用例：互斥判断单元、logtail 过滤/轮转、config/参数校验/缺依赖与缺 Java 退出码、logs 过滤与错误路径、真实 JDK 的 `logs --follow` 跟踪与自动退出、`status`/互斥/`--restart`/`kill` 端到端）；`npm test` 现覆盖 4 个测试文件共 21 个用例。
+
 ## [0.1.5] - 2026-12-21
 
 这一版按另一轮 CLI / 多目录实测逐条修复：CLI 与 GUI 彻底共用配置、目录和 quickPlay 规则，补全帮助、文档和自动化测试，并重新打包 0.1.5 安装版。
