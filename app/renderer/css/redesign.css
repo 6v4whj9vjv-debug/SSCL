@@ -211,6 +211,7 @@ body {
 .viewport {
   padding: 6px 40px 44px;
   scroll-behavior: smooth;
+  overflow-x: hidden;
 }
 .viewport > * {
   width: 100%;
@@ -647,13 +648,158 @@ body {
 @media (max-width: 1120px) {
   .viewport { padding: 6px 26px 34px; }
   .home-columns { grid-template-columns: minmax(0, 1fr); }
+  .cfg-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 980px) {
   .feature-grid { grid-template-columns: minmax(0, 1fr); }
   .play-card { padding-right: 28px; }
   .play-card .cube-mark { width: 140px; height: 140px; right: -18px; opacity: 0.07; }
 }
+@media (max-width: 860px) {
+  .head-row { flex-wrap: wrap; }
+  .dir-bar { flex-wrap: wrap; }
+  .page-head h1 { font-size: 23px; }
+  .viewport { padding: 6px 16px 30px; }
+}
 @media (prefers-reduced-motion: reduce) {
   .viewport > *, .play-card .cube-mark, .boot-cube { animation: none; }
   * { transition-duration: 0.01ms !important; }
+}
+
+/* ---------------------------- 游戏目录 / 目录栏 ---------------------------- */
+/* 当前游戏目录必须在第一屏能看见：以前只在页面顶部一行小字里，玩家得回头找 */
+.dir-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 12px;
+  padding: 5px 10px 5px 9px;
+  max-width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.028);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.dir-line:hover { border-color: var(--line-strong); background: rgba(255, 255, 255, 0.06); color: #e9ebf5; }
+.dir-line svg { width: 13px; height: 13px; flex: 0 0 13px; opacity: 0.75; }
+.dir-line .dir-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 460px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+}
+.dir-line .dir-op { color: var(--accent); font-size: 11px; white-space: nowrap; }
+
+.dir-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0 4px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  background: linear-gradient(180deg, rgba(20, 22, 34, 0.9), rgba(12, 14, 22, 0.92));
+}
+.dir-bar .dir-icon {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex: 0 0 30px;
+}
+.dir-bar .dir-icon svg { width: 15px; height: 15px; }
+.dir-bar .dir-main { flex: 1; min-width: 0; }
+.dir-bar .dir-label { font-size: 10.5px; letter-spacing: 1.2px; color: var(--text-mute); }
+.dir-bar .dir-path {
+  margin-top: 3px;
+  font-size: 12px;
+  color: #e9ebf5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dir-bar .dir-count { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; }
+
+/* 目录弹窗 */
+.gd-now {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(143, 125, 255, 0.24);
+  background: rgba(143, 125, 255, 0.08);
+}
+.gd-label { font-size: 11px; color: rgba(180, 168, 255, 0.9); }
+.gd-path { margin-top: 5px; font-size: 12.5px; color: #eef0f8; word-break: break-all; }
+.gd-meta { margin-top: 5px; font-size: 11.5px; color: var(--text-mute); }
+.gd-section { margin: 16px 0 8px; font-size: 11px; letter-spacing: 1.2px; color: var(--text-mute); }
+.gd-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.026);
+  margin-bottom: 8px;
+}
+.gd-row .gd-row-main { flex: 1; min-width: 0; }
+.gd-row .gd-row-title { font-size: 12px; color: #e6e8f2; }
+.gd-row .gd-row-title.dim { color: var(--text-mute); font-size: 11px; margin-top: 3px; }
+.gd-row .gd-row-path { font-size: 12px; color: #e6e8f2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gd-empty { padding: 12px; border-radius: 11px; border: 1px dashed var(--line-strong); color: var(--text-mute); font-size: 11.5px; }
+.gd-tip { margin: 12px 0 0; font-size: 11.5px; line-height: 1.85; color: var(--text-mute); }
+
+/* 外部进程提示条 */
+.external-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(240, 195, 124, 0.28);
+  background: rgba(240, 195, 124, 0.09);
+}
+.external-bar .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f0c37c;
+  box-shadow: 0 0 0 3px rgba(240, 195, 124, 0.16);
+  flex: 0 0 7px;
+}
+.external-bar .eb-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.external-bar .eb-text b { font-size: 12px; color: #f6d9a8; font-weight: 600; }
+.external-bar .eb-text span { font-size: 11px; color: rgba(240, 210, 165, 0.75); line-height: 1.7; }
+
+/* 版本行的损坏 / 运行中标记，以及动作区留白（避免"损坏"贴着删除按钮） */
+.tag-broken { color: #f08a8a; border-color: rgba(240, 138, 138, 0.3); background: rgba(240, 138, 138, 0.12); }
+.tag-run { color: #8ff0c2; border-color: rgba(111, 227, 176, 0.35); background: rgba(111, 227, 176, 0.12); }
+.list-row.is-broken { border-color: rgba(240, 138, 138, 0.16); background: rgba(240, 138, 138, 0.045); }
+.list-row .actions { gap: 6px; }
+.list-row .actions-gap { flex: 1 0 14px; }
+.danger-ghost { color: #ff9d9d !important; border-color: rgba(255, 138, 138, 0.24) !important; }
+
+/* 换页骨架：以前只有一行"加载中…"，整页空白会像白屏 */
+.page-skeleton { padding-top: 30px; max-width: 1140px; margin: 0 auto; }
+.page-skeleton .sk-block {
+  border-radius: 14px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.075), rgba(255, 255, 255, 0.045));
+  background-size: 220% 100%;
+  animation: sk-wave 1.15s linear infinite;
+}
+.page-skeleton .sk-title { width: 210px; height: 26px; margin-bottom: 14px; }
+.page-skeleton .sk-sub { width: 330px; height: 12px; margin-bottom: 26px; }
+.page-skeleton .sk-card { height: 96px; margin-bottom: 14px; }
+.page-skeleton .sk-card.short { height: 68px; }
+@keyframes sk-wave {
+  from { background-position: 120% 0; }
+  to { background-position: -80% 0; }
 }

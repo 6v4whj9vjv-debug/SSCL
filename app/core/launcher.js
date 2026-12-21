@@ -514,6 +514,108 @@ function status() {
   return list;
 }
 
+/* --------------------------- 外部已在跑的游戏进程 --------------------------- */
+
+// 强退启动器 / 上次没关干净时，游戏可能还在后台跑：这时再点启动就是双开，
+// 存档目录还会被 session.lock 占着。这里直接问系统要 java 进程的命令行，
+// 找出命令行里带 Minecraft 主类、且 --gameDir 落在我们游戏目录里的进程。
+let externalCache = { at: 0, key: '', list: [] };
+const EXTERNAL_TTL = 4000;
+
+function parseArg(commandLine, name) {
+  const match = commandLine.match(new RegExp(`--${name}\\s+(?:"([^"]+)"|(\\S+))`));
+  return match ? match[1] || match[2] || '' : '';
+}
+
+// PowerShell 的 ConvertTo-Json 把日期序列化成 /Date(1797832890029)/
+function parseCimDate(value) {
+  if (!value) return 0;
+  if (typeof value === 'number') return value;
+  const match = String(value).match(/\/Date\((\d+)\)\//);
+  if (match) return Number(match[1]);
+  const time = new Date(value).getTime();
+  return Number.isFinite(time) ? time : 0;
+}
+
+function listGameProcesses(gameDir) {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32' || !gameDir) return resolve([]);
+    const key = path.resolve(gameDir).toLowerCase();
+    if (externalCache.key === key && Date.now() - externalCache.at < EXTERNAL_TTL) {
+      return resolve(externalCache.list);
+    }
+    // 命令行里不要出现双引号：execFile 会二次转义，PowerShell 收到 \" 会直接语法报错
+    const script =
+      "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" +
+      "$ErrorActionPreference='SilentlyContinue';" +
+      "$list = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'java.exe' -or $_.Name -eq 'javaw.exe' };" +
+      "@($list) | Select-Object ProcessId,CommandLine,CreationDate | ConvertTo-Json -Compress";
+    // 用 -EncodedCommand 传脚本：避免参数里的引号/花括号被 Windows 命令行二次转义
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err && !stdout) return resolve(externalCache.list || []);
+        let raw = [];
+        try {
+          const parsed = JSON.parse(String(stdout || '[]').trim() || '[]');
+          raw = Array.isArray(parsed) ? parsed : [parsed];
+        } catch (_) {
+          return resolve(externalCache.list || []);
+        }
+        const root = path.resolve(gameDir).toLowerCase();
+        const list = [];
+        for (const item of raw) {
+          const cmd = String(item.CommandLine || '');
+          if (!cmd) continue;
+          // 原版 / Forge / NeoForge / Fabric 的主类都在这个范围内
+          if (!/net\.minecraft\.client\.main\.Main|BootstrapLauncher|net\.minecraft\.launchwrapper/.test(cmd)) continue;
+          const dir = parseArg(cmd, 'gameDir');
+          if (!dir) continue;
+          const abs = path.resolve(dir).toLowerCase();
+          // 隔离实例的 gameDir 是 versions/<id>，也算在当前游戏目录里
+          if (abs !== root && !abs.startsWith(root + path.sep)) continue;
+          list.push({
+            pid: item.ProcessId,
+            versionId: parseArg(cmd, 'version'),
+            gameDir: dir,
+            startedAt: parseCimDate(item.CreationDate),
+            isolated: abs !== root,
+          });
+        }
+        externalCache = { at: Date.now(), key, list };
+        resolve(list);
+      },
+    );
+  });
+}
+
+// 同步拿上一次扫描结果（首页首屏用，避免为了查进程把界面卡住），同时后台刷新
+function cachedGameProcesses(gameDir) {
+  if (!gameDir) return [];
+  const key = path.resolve(gameDir).toLowerCase();
+  if (externalCache.key === key && Date.now() - externalCache.at < EXTERNAL_TTL) return externalCache.list;
+  listGameProcesses(gameDir);
+  return externalCache.key === key ? externalCache.list : [];
+}
+
+// 结束外部进程：连带子进程一起结束，和"停止游戏"一致
+function killProcess(pid) {
+  if (!pid) return false;
+  try {
+    require('child_process').execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    externalCache = { at: 0, key: '', list: [] };
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function stop(versionId) {
   const entry = running.get(versionId);
   if (!entry) return false;
@@ -549,6 +651,9 @@ module.exports = {
   stop,
   status,
   runningIds,
+  listGameProcesses,
+  cachedGameProcesses,
+  killProcess,
   isAlive,
   detectJava,
   javaMajorVersion,

@@ -1,5 +1,5 @@
 import { call } from '../api.js';
-import { $, icon, esc, fmtBytes, fmtDate, toast } from '../ui.js';
+import { $, icon, esc, fmtBytes, fmtDate, toast, confirmDialog } from '../ui.js';
 import { launchWithAnimation } from '../launchfx.js';
 import { loadImage, drawHead, drawDefaultHead } from '../skinrender.js';
 
@@ -13,9 +13,19 @@ export async function mount(container, ctx) {
   const settings = info.store;
   const account = settings.account || { name: 'Steve' };
   const running = info.running || [];
+  const external = info.external || [];
   const lastId = settings.lastVersionId || (versions[0] && versions[0].id) || '';
-  const last = versions.find((v) => v.id === lastId) || versions[0] || null;
+  // 上次玩的版本如果已经损坏（缺 json），不能拿来当首屏主版本，否则一点启动就报错
+  const last =
+    versions.find((v) => v.id === lastId && !v.corrupted) ||
+    versions.find((v) => !v.corrupted) ||
+    versions[0] ||
+    null;
+  const playableVersions = versions.filter((v) => !v.corrupted);
+  const brokenCount = versions.length - playableVersions.length;
   const skinFile = account.skin && skins.find((s) => s.path === account.skin);
+  // 模组数只认"这个版本实际会加载的 mods 目录"，和版本列表/启动确认框/资源面板同一个来源
+  const modCount = last ? last.modCount || 0 : 0;
   const greeting = (() => {
     const h = new Date().getHours();
     if (h < 6) return '凌晨好';
@@ -24,8 +34,24 @@ export async function mount(container, ctx) {
     if (h < 19) return '下午好';
     return '晚上好';
   })();
+  // system:stats 给的是 MB，界面统一按 GB 显示（原来直接把 MB 当 GB 显示成 14952.0 GB）
+  const usedMemGB = (stats.totalMem - stats.freeMem) / 1024;
+  const totalMemGB = stats.totalMem / 1024;
   const memUse = stats.totalMem ? Math.round(((stats.totalMem - stats.freeMem) / stats.totalMem) * 100) : 0;
-  const rssPct = Math.min(100, Math.round(((stats.rss || 0) / 8192) * 100));
+  const rssPct = Math.min(100, Math.round(((stats.rss || 0) / (stats.totalMem || 8192)) * 100));
+
+  // 后台还有游戏在跑时给一条能直接处理的提示（强退过的玩家最需要这个）
+  const externalBar = (list) =>
+    list && list.length
+      ? `<div class="external-bar">
+          <span class="dot warn"></span>
+          <div class="eb-text">
+            <b>${esc(list.map((p) => p.versionId || `PID ${p.pid}`).join('、'))} 还在后台运行</b>
+            <span>不是当前启动器启动的（多半是上次强退留下的）。现在再启动会双开，存档目录也会被 session.lock 锁住。</span>
+          </div>
+          <button class="btn sm" data-kill="${esc(list[0].pid)}">结束这个进程</button>
+        </div>`
+      : '';
 
   container.innerHTML = `
     <div class="home-top">
@@ -34,9 +60,13 @@ export async function mount(container, ctx) {
         <h1>${esc(greeting)}，${esc(account.name)}</h1>
         <div class="sub">${
           versions.length
-            ? `已安装 ${versions.length} 个版本，${stats.modCount} 个模组就绪。`
+            ? `已安装 ${versions.length} 个版本${brokenCount ? `（其中 ${brokenCount} 个缺 json，列表里标了「损坏」）` : ''}，当前版本 ${modCount} 个模组。`
             : '还没有安装游戏版本，先从一个版本开始。'
         }</div>
+        <button class="dir-line" id="homeDir" title="切换游戏目录">
+          ${icon('folderOpen')}<span class="dir-path">${esc(info.gameDir || '')}</span>
+          <span class="dir-op">切换 / 恢复</span>
+        </button>
       </div>
       <button class="btn" id="homeAccount" title="切换账户 / 正版登录">
         ${icon(account.type === 'msa' ? 'shield' : 'user')}
@@ -54,21 +84,24 @@ export async function mount(container, ctx) {
       <div class="chips">
         <span class="kv-chip">Java <b>${esc(last ? last.javaVersion : '—')}</b></span>
         <span class="kv-chip">内存 <b>${esc(settings.memory.min)} – ${esc(settings.memory.max)} MB</b></span>
-        <span class="kv-chip">模组 <b>${stats.modCount} 个</b></span>
-        <span class="kv-chip">${esc(last && last.isolated ? '独立 mods' : '模组与存档共用')}</span>
+        <span class="kv-chip">模组 <b>${modCount} 个</b></span>
+        <span class="kv-chip" title="${esc(last && last.modsDir ? last.modsDir : '')}">${
+          esc(last && last.isolated ? '独立模组（只给这个版本）' : '共用模组（和所有版本共用）')
+        }</span>
         ${
           running.length
             ? `<span class="runtime-pill"><span class="dot"></span>${esc(running.join('、'))} 运行中</span>`
             : ''
         }
       </div>
+      <div id="homeExternal">${externalBar(external)}</div>
       <div class="play-actions">
         <select class="input" id="homeVersion">
-          ${versions.length
-            ? versions.map((v) => `<option value="${esc(v.id)}" ${v.id === lastId ? 'selected' : ''}>${esc(v.id)}</option>`).join('')
+          ${playableVersions.length
+            ? playableVersions.map((v) => `<option value="${esc(v.id)}" ${v.id === (last && last.id) ? 'selected' : ''}>${esc(v.id)}</option>`).join('')
             : '<option value="">没有可用版本</option>'}
         </select>
-        <button class="btn primary lg" id="homeLaunch" ${versions.length ? '' : 'disabled'}>
+        <button class="btn primary lg" id="homeLaunch" ${playableVersions.length ? '' : 'disabled'}>
           ${icon('play')}开始游戏
         </button>
         ${
@@ -110,9 +143,9 @@ export async function mount(container, ctx) {
         </div>
         <div style="padding:10px 14px 14px">
           ${
-            versions.length
+            versions.length && playableVersions.length
               ? `<div class="list" style="margin-top:4px">
-                  ${versions
+                  ${playableVersions
                     .slice(0, 6)
                     .map(
                       (v) => `<div class="list-row" style="padding:11px 12px">
@@ -144,7 +177,7 @@ export async function mount(container, ctx) {
             <div class="perf-row">
               <div class="p-label">系统内存</div>
               <div class="p-bar"><i style="width:${memUse}%"></i></div>
-              <div class="p-val">${(stats.totalMem - stats.freeMem).toFixed(1)} / ${stats.totalMem.toFixed(1)} GB</div>
+              <div class="p-val">${usedMemGB.toFixed(1)} / ${totalMemGB.toFixed(1)} GB</div>
             </div>
             <div class="perf-row">
               <div class="p-label">启动器占用</div>
@@ -252,6 +285,43 @@ export async function mount(container, ctx) {
     const { openAccountDialog } = await import('../account.js');
     openAccountDialog({ onChanged: () => ctx.navigate('home', {}, { push: false }) });
   });
+
+  // 当前游戏目录直接点开就能切换 / 恢复上一次，不用再回头找设置页
+  const dirBtn = $('#homeDir', container);
+  if (dirBtn) {
+    dirBtn.addEventListener('click', async () => {
+      const { openGameDirDialog } = await import('../dirdialog.js');
+      openGameDirDialog({ onChanged: () => ctx.navigate('home', {}, { push: false }) });
+    });
+  }
+  const bindKill = (scope) => {
+    scope.querySelectorAll('[data-kill]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const yes = await confirmDialog({
+          title: '结束后台游戏进程',
+          message:
+            '这个游戏不是现在这个启动器启动的（多半是上次强退留下的）。结束后等 5–10 秒再启动，存档不会坏；如果那个游戏窗口还能打开，直接关掉窗口更稳妥。',
+          confirmText: '结束进程',
+          danger: true,
+        });
+        if (!yes) return;
+        const res = await call('processes:kill', { pid: Number(btn.dataset.kill) }).catch(() => null);
+        toast(res && res.killed ? '已结束后台游戏进程' : '进程可能已经退出', res && res.killed ? 'ok' : 'info');
+        ctx.navigate('home', {}, { push: false });
+      });
+    });
+  };
+  bindKill(container);
+  // app:info 用的是缓存，这里补一次最新的后台进程状态
+  call('processes:list')
+    .then((res) => {
+      const box = $('#homeExternal', container);
+      if (!box) return;
+      const list = (res && res.external) || [];
+      box.innerHTML = externalBar(list);
+      bindKill(box);
+    })
+    .catch(() => {});
 
   return {
     onEvent(event) {

@@ -147,30 +147,35 @@ function openLoaderDialog({ versions, onDone }) {
 export async function mount(container, ctx) {
   let versions = [];
   let keyword = '';
-  let dirHint = null;
+  let dirs = null;
   let settings = await call('settings:get');
 
   async function load() {
-    [versions, dirHint] = await Promise.all([call('versions:list'), call('game:dir-hint').catch(() => null)]);
+    [versions, dirs, settings] = await Promise.all([
+      call('versions:list'),
+      call('game:dirs').catch(() => null),
+      call('settings:get'),
+    ]);
     render();
   }
 
-  async function switchGameDir(dir) {
-    await call('settings:patch', { gameDir: dir });
-    settings = await call('settings:get');
-    toast(`游戏目录已切换到 ${dir}`, 'ok', 3200);
-    await load();
+  async function openDirDialog() {
+    const { openGameDirDialog } = await import('../dirdialog.js');
+    openGameDirDialog({ onChanged: () => load() });
   }
 
   function render() {
     const filtered = versions.filter((v) => !keyword || v.id.toLowerCase().includes(keyword.toLowerCase()));
     const current = settings.lastVersionId;
+    const currentDir = (dirs && dirs.current) || { path: settings.gameDir, count: versions.length };
+    const previous = dirs && dirs.previous;
+    const others = (dirs && dirs.others) || [];
     container.innerHTML = `
       <div class="page-head">
         <div class="head-row">
           <div class="grow">
             <h1>游戏版本</h1>
-            <p class="page-sub">已安装 ${versions.length} 个版本 · 当前游戏目录 <span class="mono">${esc(settings.gameDir || '')}</span></p>
+            <p class="page-sub">这个目录里有 ${versions.length} 个版本实例</p>
           </div>
           <div class="row" style="gap:8px;padding-top:6px">
             <button class="btn primary" id="vLoader">${icon('package')}安装加载器</button>
@@ -182,14 +187,25 @@ export async function mount(container, ctx) {
         </div>
       </div>
 
+      <div class="dir-bar">
+        <span class="dir-icon">${icon('folderOpen')}</span>
+        <div class="dir-main">
+          <div class="dir-label">当前游戏目录</div>
+          <div class="dir-path mono selectable">${esc(currentDir.path || '')}</div>
+        </div>
+        <div class="dir-count">${currentDir.count} 个版本</div>
+        <button class="btn sm" id="vDirSwitch">切换目录</button>
+        ${previous ? `<button class="btn sm ghost" id="vDirRestore" title="回到 ${esc(previous.path)}">恢复上一次</button>` : ''}
+      </div>
+
       ${
-        dirHint && dirHint.suggest
+        others.length
           ? `<div class="hint-bar">
               <div class="hint-text">
-                <b>启动器旁边还有一个游戏目录：${esc(dirHint.detected)}</b>
-                <div class="text-xs muted">那里有 ${dirHint.detectedCount} 个版本，现在显示的是 ${esc(dirHint.current)}（${dirHint.currentCount} 个）。如果整合包是放在启动器旁边的，点右边切换就能看到。</div>
+                <b>别的目录里还有整合包：${esc(others[0].path)}（${others[0].count} 个版本）</b>
+                <div class="text-xs muted">刚装的实例如果搜不到，多半是装在了另一个目录。切换只改读取位置，不会动文件。</div>
               </div>
-              <button class="btn sm primary" id="vSwitchDir">切换到那个目录</button>
+              <button class="btn sm primary" id="vSwitchDir">切过去看看</button>
             </div>`
           : ''
       }
@@ -207,7 +223,7 @@ export async function mount(container, ctx) {
           filtered.length
             ? filtered
                 .map(
-                  (v) => `<div class="list-row">
+                  (v) => `<div class="list-row ${v.corrupted ? 'is-broken' : ''}">
                     <div class="badge">${
                       v.corrupted
                         ? icon('alert')
@@ -219,18 +235,19 @@ export async function mount(container, ctx) {
                         ${v.id === current && !v.corrupted ? '<span class="tag" style="color:#f4c39c;border-color:rgba(240,162,89,.3);background:rgba(240,162,89,.12)">默认</span>' : ''}
                         ${
                           v.corrupted
-                            ? '<span class="tag" style="color:#f08a8a;border-color:rgba(240,138,138,.3);background:rgba(240,138,138,.12)">损坏</span>'
+                            ? '<span class="tag tag-broken">损坏 · 缺版本 json</span>'
                             : v.isolated
-                              ? `<span class="tag tag-click" data-isolate="${esc(v.id)}" title="这个版本有自己的 mods 和存档，和其他版本互不影响。点一下改成共用">独立 mods（只给这个版本用）</span>`
-                              : `<span class="tag tag-click" data-isolate="${esc(v.id)}" title="模组和存档放在游戏根目录，所有版本共用。点一下改成独立">模组和存档跟别的版本共用</span>`
+                              ? `<span class="tag tag-click" data-isolate="${esc(v.id)}" title="这个版本有自己的 mods 和存档，和其他版本互不影响。点一下改成共用">独立模组（只给这个版本用）</span>`
+                              : `<span class="tag tag-click" data-isolate="${esc(v.id)}" title="模组和存档放在游戏根目录，所有版本共用。点一下改成独立">共用模组（和所有版本共用）</span>`
                         }
-                        ${v.running ? '<span class="tag" style="color:#8ff0c2;border-color:rgba(111,227,176,.35);background:rgba(111,227,176,.12)">运行中</span>' : ''}
+                        ${v.running ? '<span class="tag tag-run">运行中</span>' : ''}
+                        ${v.external ? `<span class="tag tag-run" title="这个进程不是当前启动器启动的">后台运行中 · PID ${esc(v.external.pid)}</span>` : ''}
                         ${!v.corrupted && v.missingCount ? `<span class="tag" style="color:#f0c37c;border-color:rgba(240,195,124,.3);background:rgba(240,195,124,.12)">缺 ${v.missingCount} 个依赖</span>` : ''}
                       </div>
                       <div class="sub">
                         ${
                           v.corrupted
-                            ? `<span>${esc(v.error || '版本 JSON 无法解析')}</span><span>${fmtDate(v.releaseTime)}</span>`
+                            ? `<span>${esc(v.error || '版本 JSON 无法解析')}</span><span>${fmtDate(v.releaseTime)}</span><span>删掉这个文件夹不会影响其它版本</span>`
                             : `<span>Java ${esc(v.javaVersion)}</span>
                         ${v.mcVersion && v.mcVersion !== v.id ? `<span>MC ${esc(v.mcVersion)}</span>` : ''}
                         <span>${v.modCount || 0} 个模组</span>
@@ -243,15 +260,19 @@ export async function mount(container, ctx) {
                     <div class="actions">
                       ${
                         v.corrupted
-                          ? `<button class="btn sm ghost" data-folder="${esc(v.id)}" title="打开版本文件夹">${icon('folderOpen')}</button>
-                             <button class="btn sm ghost" data-del="${esc(v.id)}" title="删除版本">${icon('trash')}</button>`
+                          ? `<button class="btn sm" data-folder="${esc(v.id)}">${icon('folderOpen')}打开文件夹</button>
+                             <span class="actions-gap"></span>
+                             <button class="btn sm danger-ghost" data-del="${esc(v.id)}" title="删除这个版本文件夹">${icon('trash')}删除</button>`
                           : `${
                               v.running
                                 ? `<button class="btn sm danger" data-stop="${esc(v.id)}">${icon('stop')}停止游戏</button>`
-                                : `<button class="btn sm primary" data-launch="${esc(v.id)}">${icon('play')}启动</button>`
+                                : v.external
+                                  ? `<button class="btn sm danger" data-kill="${esc(v.external.pid)}">${icon('stop')}结束进程</button>`
+                                  : `<button class="btn sm primary" data-launch="${esc(v.id)}">${icon('play')}启动</button>`
                             }
                         <button class="btn sm" data-default="${esc(v.id)}">设为默认</button>
                         ${v.missingCount ? `<button class="btn sm" data-repair="${esc(v.id)}" title="只补下缺失的依赖文件">补全依赖</button>` : ''}
+                        <span class="actions-gap"></span>
                         <button class="btn sm ghost" data-detail="${esc(v.id)}" title="版本详情">${icon('info')}</button>
                         <button class="btn sm ghost" data-folder="${esc(v.id)}" title="打开版本文件夹">${icon('folderOpen')}</button>
                         <button class="btn sm ghost" data-del="${esc(v.id)}" title="删除版本">${icon('trash')}</button>`
@@ -260,9 +281,9 @@ export async function mount(container, ctx) {
                   </div>`,
                 )
                 .join('')
-            : `<div class="empty">${icon('package')}<div>这个游戏目录里没有版本：${esc(settings.gameDir || '')}</div>
+            : `<div class="empty">${icon('package')}<div>这个游戏目录里没有版本：${esc(currentDir.path || '')}</div>
                  <div class="row" style="gap:8px;justify-content:center;margin-top:10px">
-                   ${dirHint && dirHint.detectedCount ? `<button class="btn sm primary" id="vSwitchDirEmpty">切换到有 ${dirHint.detectedCount} 个版本的目录</button>` : ''}
+                   ${others.length ? `<button class="btn sm primary" id="vSwitchDirEmpty">切到有 ${others[0].count} 个版本的目录</button>` : ''}
                    <button class="btn sm" id="vPickDir">手动选择游戏目录</button>
                  </div></div>`
         }
@@ -289,16 +310,22 @@ export async function mount(container, ctx) {
       }
     });
     $('#vRefresh', container).addEventListener('click', load);
-    const switchBtn = $('#vSwitchDir', container) || $('#vSwitchDirEmpty', container);
-    if (switchBtn && dirHint) {
-      switchBtn.addEventListener('click', () => switchGameDir(dirHint.detected));
-    }
-    const pickBtn = $('#vPickDir', container);
-    if (pickBtn) {
-      pickBtn.addEventListener('click', async () => {
-        const res = await call('settings:choose-dir');
-        if (res.canceled || !res.path) return;
-        await switchGameDir(res.path);
+    ['#vDirSwitch', '#vSwitchDir', '#vSwitchDirEmpty', '#vPickDir'].forEach((sel) => {
+      const btn = $(sel, container);
+      if (btn) btn.addEventListener('click', openDirDialog);
+    });
+    const restoreBtn = $('#vDirRestore', container);
+    if (restoreBtn && previous) {
+      restoreBtn.addEventListener('click', async () => {
+        restoreBtn.disabled = true;
+        try {
+          const res = await call('game:restore-dir');
+          toast(`已恢复到 ${res.after.path}（${res.after.count} 个版本）`, 'ok', 4200);
+          await load();
+        } catch (err) {
+          restoreBtn.disabled = false;
+          toast(`恢复失败：${err.message}`, 'err', 4800);
+        }
       });
     }
     $('#vSearch', container).addEventListener('input', (e) => {
@@ -328,7 +355,23 @@ export async function mount(container, ctx) {
         await load();
       });
     });
-    // 点"模组和存档跟别的版本共用"这行小字，就能改成独立 mods（或改回去）
+    // 上次强退留下的游戏进程：不结束掉就会双开、存档被锁
+    container.querySelectorAll('[data-kill]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const yes = await confirmDialog({
+          title: '结束后台游戏进程',
+          message:
+            '这个游戏不是当前启动器启动的（多半是上次强退留下的）。结束后等 5–10 秒再点启动，存档不会坏；如果还能打开那个游戏窗口，直接关窗口更稳妥。',
+          confirmText: '结束进程',
+          danger: true,
+        });
+        if (!yes) return;
+        const res = await call('processes:kill', { pid: Number(btn.dataset.kill) }).catch(() => null);
+        toast(res && res.killed ? '已结束后台游戏进程' : '进程可能已经退出', res && res.killed ? 'ok' : 'info');
+        await load();
+      });
+    });
+    // 点"共用模组（和所有版本共用）"这行小字，就能改成独立模组（或改回去）
     container.querySelectorAll('[data-isolate]').forEach((tag) => {
       tag.addEventListener('click', async () => {
         const id = tag.dataset.isolate;
@@ -340,7 +383,7 @@ export async function mount(container, ctx) {
           const res = await call('versions:isolate', { id, isolated: toIsolated });
           toast(
             toIsolated
-              ? `${id} 已改为独立 mods：已复制 ${res.copied} 个模组到 versions/${id}/mods（共 ${res.modCount} 个）`
+              ? `${id} 已改为独立模组：已复制 ${res.copied} 个模组到 versions/${id}/mods（共 ${res.modCount} 个）`
               : `${id} 已改回共用游戏根目录的 mods（原来的模组仍留在版本目录里，不会删除）`,
             'ok',
             4600,
@@ -398,8 +441,8 @@ export async function mount(container, ctx) {
             [
               '模组归属',
               detail.isolated
-                ? `独立 mods（只给这个版本用，${entry.modCount || 0} 个模组）`
-                : `跟所有版本共用（${entry.modCount || 0} 个模组）`,
+                ? `独立模组（只给这个版本用，${entry.modCount || 0} 个模组）`
+                : `共用模组（所有版本一起用，${entry.modCount || 0} 个模组）`,
             ],
             ['模组目录', detail.modsDir],
             ['缺失依赖', missing.length ? `${missing.length} 个` : '无'],
@@ -412,7 +455,7 @@ export async function mount(container, ctx) {
               .map(([k, v]) => `<div class="kv"><span>${esc(k)}</span><span class="selectable">${esc(v)}</span></div>`)
               .join('')}</div>`,
             footer: `<button class="btn ghost" data-close>关闭</button>
-              <button class="btn" id="vDetailIsolate">${detail.isolated ? '改成共用 mods' : '改成独立 mods'}</button>
+              <button class="btn" id="vDetailIsolate">${detail.isolated ? '改成共用模组' : '改成独立模组'}</button>
               ${missing.length ? `<button class="btn primary" id="vDetailRepair">补全缺失依赖</button>` : ''}
               <button class="btn" id="vDetailLogs">${icon('info')}打开日志目录</button>
               <button class="btn" id="vDetailMods">${icon('folderOpen')}打开模组目录</button>
@@ -430,7 +473,7 @@ export async function mount(container, ctx) {
                   const res = await call('versions:isolate', { id, isolated: !detail.isolated });
                   toast(
                     res.isolated
-                      ? `已改为独立 mods（复制了 ${res.copied} 个模组，现在共 ${res.modCount} 个）`
+                      ? `已改为独立模组（复制了 ${res.copied} 个模组，现在共 ${res.modCount} 个）`
                       : '已改回共用游戏根目录的 mods',
                     'ok',
                     4200,

@@ -89,6 +89,8 @@ const DEFAULT_UPDATE_SOURCE = 'https://github.com/6v4whj9vjv-debug/SSCL';
 const defaults = () => ({
   gameDir: detectGameDir(),
   gameDirPicked: false,
+  // 上一次用过的游戏目录：切错了能一键回来，避免"一键把自己的东西变没了"
+  gameDirPrev: '',
   javaPath: '',
   memory: { min: 1024, max: 4096 },
   memoryAuto: false,
@@ -171,12 +173,16 @@ class Store {
       this.needsSave = true;
     }
     // 老版本默认值会跳到上一级目录，导致界面看不到启动器旁边的 .minecraft；
-    // 用户没手工指定过目录时，按新规则重新探测一次并自动纠正。
+    // 但玩家正在用的目录只要还有版本，就绝不能悄悄换掉（换了他的东西就像"消失"了）。
     if (!parsed || !parsed.gameDirPicked) {
-      const detected = detectGameDir();
-      if (detected && path.resolve(detected) !== path.resolve(merged.gameDir || '')) {
-        merged.gameDir = detected;
-        this.needsSave = true;
+      const saved = merged.gameDir || '';
+      const savedCount = saved ? versionsCount(resolveGameRoot(saved)) : -1;
+      if (savedCount <= 0) {
+        const detected = detectGameDir();
+        if (detected && path.resolve(detected) !== path.resolve(saved)) {
+          merged.gameDir = detected;
+          this.needsSave = true;
+        }
       }
     } else if (merged.gameDir) {
       // 就算手工选过，也把「选了 .minecraft 上一级」这种情况自动纠正到真正的游戏目录
@@ -251,4 +257,4 @@ function getStore() {
   return store;
 }
 
-module.exports = { getStore, detectGameDir, resolveGameRoot };
+module.exports = { getStore, detectGameDir, resolveGameRoot, candidatesForGameDir, versionsCount };

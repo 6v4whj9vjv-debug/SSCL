@@ -178,7 +178,14 @@ async function navigate(id, params = {}, options = {}) {
   state.route = id;
   state.params = params;
   markActive();
-  viewport.innerHTML = '<div class="page-loading" style="padding:40px 0;color:rgba(255,255,255,.3);font-size:12px">加载中…</div>';
+  // 换页时先铺骨架，别让玩家对着空白等一两秒（原来的"加载中…"一行小字看起来就像白屏）
+  viewport.innerHTML = `<div class="page-skeleton">
+    <div class="sk-block sk-title"></div>
+    <div class="sk-block sk-sub"></div>
+    <div class="sk-block sk-card"></div>
+    <div class="sk-block sk-card short"></div>
+    <div class="sk-block sk-card"></div>
+  </div>`;
   try {
     const mod = await import(PAGE_MODULES[id]);
     const pageState = await mod.mount(viewport, {
@@ -285,15 +292,20 @@ async function updateBell() {
 async function showSystemStatus() {
   const info = await call('app:info');
   const stats = await call('system:stats');
+  const external = info.external || [];
   const rows = [
     ['启动器版本', info.version],
-    ['游戏目录', info.gameDir],
+    ['当前游戏目录', info.gameDir],
+    ['上一次的目录', info.gameDirPrev || '（还没有切换过）'],
     ['Java 运行环境', '已就绪'],
     ['已安装版本', `${stats.versionCount} 个`],
-    ['模组数量', `${stats.modCount} 个`],
-    ['可用内存', `${(stats.freeMem / 1024).toFixed(1)} GB / ${(stats.totalMem / 1024).toFixed(1)} GB`],
+    ['当前版本模组', `${stats.lastModCount || 0} 个`],
+    ['本机内存', `可用 ${(stats.freeMem / 1024).toFixed(1)} GB / 共 ${(stats.totalMem / 1024).toFixed(1)} GB`],
     ['本机局域网 IP', (info.ips || []).map((i) => i.address).join('、') || '未连接网络'],
   ];
+  if (external.length) {
+    rows.push(['后台游戏进程', external.map((p) => `${p.versionId || '未知'} (PID ${p.pid})`).join('、')]);
+  }
   openModal({
     title: '系统状态',
     body: `<div style="display:flex;flex-direction:column;gap:2px">

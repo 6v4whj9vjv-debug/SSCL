@@ -77,13 +77,44 @@ export function showRunningCard({ versionId, startedAt, modCount, memory, pid, r
 // 重开启动器 / 切页后恢复运行状态
 export async function restoreRunningCard() {
   try {
-    const list = await call('launch:status');
-    if (!list || !list.length) return;
-    const first = list[0];
-    showRunningCard({ versionId: first.versionId || first.id, startedAt: first.startedAt, pid: first.pid, ready: true });
+    const res = await call('processes:list');
+    const list = (res && res.running) || [];
+    if (list.length) {
+      const first = list[0];
+      showRunningCard({ versionId: first.versionId || first.id, startedAt: first.startedAt, pid: first.pid, ready: true });
+      return;
+    }
+    // 启动器重启后，游戏可能还在后台跑（不是当前进程启动的）：这里也要提示，否则首页显示"未运行"
+    const external = (res && res.external) || [];
+    if (external.length) showExternalCard(external);
   } catch (_) {
     /* 没运行就什么都不做 */
   }
+}
+
+function showExternalCard(list) {
+  clearRunningCard();
+  const first = list[0];
+  const card = document.createElement('div');
+  card.className = 'run-card';
+  card.innerHTML = `
+    <div class="rc-head">
+      <span class="rc-dot warn"></span>
+      <b>${esc(first.versionId || '游戏')} 还在后台跑</b>
+    </div>
+    <div class="rc-sub">PID ${esc(first.pid)} · 不是当前启动器启动的<br>现在启动会双开，存档会被锁定</div>
+    <div class="rc-actions">
+      <button class="btn sm" data-rc-detail>怎么处理</button>
+      <button class="btn sm danger" data-rc-kill>结束进程</button>
+    </div>`;
+  document.body.appendChild(card);
+  runningCard = card;
+  card.querySelector('[data-rc-detail]').addEventListener('click', () => showExternalConflict(''));
+  card.querySelector('[data-rc-kill]').addEventListener('click', async () => {
+    const res = await call('processes:kill', { pid: Number(first.pid) }).catch(() => null);
+    clearRunningCard();
+    toast(res && res.killed ? '已结束后台游戏进程，等 5–10 秒再启动' : '进程可能已经退出', res && res.killed ? 'ok' : 'info', 4200);
+  });
 }
 
 // 游戏退出（正常关闭或崩溃）时把卡片收掉；加载完成时把卡片状态改成"已进入游戏"
@@ -101,14 +132,68 @@ onEvent((event) => {
 
 /* ------------------------------ 启动前确认 ------------------------------ */
 
-async function askLaunch({ version, modCount, memory }) {
+// 外部已经在跑的游戏：给玩家看得懂的处理办法，而不是一句"已经在运行"
+export async function showExternalConflict(fallbackMessage) {
+  let list = [];
+  try {
+    const res = await call('processes:list');
+    list = (res && res.external) || [];
+  } catch (_) {
+    list = [];
+  }
+  const rows = list.length
+    ? list
+        .map(
+          (p) => `<div class="list-row" style="padding:10px 12px">
+            <div class="badge">${esc((p.versionId || 'MC').slice(0, 2))}</div>
+            <div class="info">
+              <div class="title">${esc(p.versionId || '未知版本')} · PID ${esc(p.pid)}</div>
+              <div class="sub"><span>${esc(p.gameDir || '')}</span></div>
+            </div>
+            <div class="actions"><button class="btn sm danger" data-kill="${esc(p.pid)}">结束进程</button></div>
+          </div>`,
+        )
+        .join('')
+    : '';
+  openModal({
+    title: '已经有一个游戏在后台跑',
+    body: `<div class="col" style="gap:10px">
+      <p class="text-xs muted" style="margin:0;line-height:1.9">
+        ${esc(fallbackMessage || '')}
+      </p>
+      <p class="text-xs muted" style="margin:0;line-height:1.9">
+        存档目录里有一个 <span class="mono">session.lock</span>，它被这个进程占着，所以第二个游戏进存档会提示「被另一个正在运行的实例锁定」。
+        先关掉那个游戏窗口是最安全的做法；窗口已经找不到、或者进程是上次强退留下的，可以点下面的「结束进程」，等 5–10 秒再启动，存档不会被写坏。
+      </p>
+      ${rows ? `<div class="list" style="margin-top:2px">${rows}</div>` : ''}
+    </div>`,
+    footer: `<button class="btn ghost" data-close>知道了</button>
+      <button class="btn" id="ecTaskmgr">打开任务管理器</button>`,
+    onMount(el, close) {
+      el.querySelectorAll('[data-kill]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          btn.textContent = '结束中…';
+          const res = await call('processes:kill', { pid: Number(btn.dataset.kill) }).catch(() => null);
+          toast(res && res.killed ? '已结束该进程，等 5–10 秒再启动' : '进程可能已经退出', res && res.killed ? 'ok' : 'info', 4200);
+          close();
+        });
+      });
+      el.querySelector('#ecTaskmgr').addEventListener('click', () => call('app:open-external', { url: 'taskmgr' }).catch(() => {}));
+    },
+  });
+}
+
+async function askLaunch({ version, modCount, memory, gameDir }) {
   return new Promise((resolve) => {
     openModal({
       title: '确认启动',
       body: `<div class="col" style="gap:6px">
         <div class="kv"><span>版本</span><span>${esc(version.id)}</span></div>
         <div class="kv"><span>加载器</span><span>${esc(version.loader.label)}</span></div>
-        <div class="kv"><span>模组</span><span>${modCount} 个${modCount ? '' : '（这个版本没有模组）'}</span></div>
+        <div class="kv"><span>模组</span><span>${modCount} 个${modCount ? '' : '（这个版本确实没有模组）'}</span></div>
+        <div class="kv"><span>模组目录</span><span class="mono" style="font-size:11px">${esc(version.modsDir || '')}</span></div>
+        <div class="kv"><span>游戏目录</span><span class="mono" style="font-size:11px">${esc(gameDir || '')}</span></div>
         <div class="kv"><span>内存</span><span>${memory.min} – ${memory.max} MB</span></div>
         <label class="row" style="gap:8px;margin-top:8px;font-size:12px;color:var(--text-mute)">
           <input type="checkbox" id="lcSkip"> 以后不再询问
@@ -147,7 +232,7 @@ export async function launchWithAnimation(version, { accountName } = {}) {
   }
 
   if (settings.launchConfirm !== false) {
-    const go = await askLaunch({ version, modCount, memory });
+    const go = await askLaunch({ version, modCount, memory, gameDir: settings.gameDir });
     if (!go) return { ok: false, canceled: true };
   }
 
@@ -158,6 +243,7 @@ export async function launchWithAnimation(version, { accountName } = {}) {
       showRunningCard({ versionId: version.id, startedAt: Date.now(), modCount: res.modCount, memory: res.memory, pid: res.pid });
       return { ok: true, ...res };
     } catch (err) {
+      if (/后台运行|已经在运行/.test(err.message)) showExternalConflict(err.message);
       toast(`启动失败：${err.message}`, 'err', 5200);
       return { ok: false, error: err.message };
     }
@@ -312,6 +398,7 @@ export async function launchWithAnimation(version, { accountName } = {}) {
     bar.style.width = '100%';
     appendLog(`启动失败：${err.message}`, 'l-err');
     hint.textContent = '可以直接关掉这个窗口，按提示处理后重试';
+    if (/后台运行|已经在运行/.test(err.message)) showExternalConflict(err.message);
     cancelBtn.remove();
     const close = document.createElement('button');
     close.className = 'btn sm';

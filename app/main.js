@@ -6,7 +6,7 @@ const os = require('os');
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const AdmZip = require('adm-zip');
 
-const { getStore, detectGameDir, resolveGameRoot } = require('./core/store');
+const { getStore, detectGameDir, resolveGameRoot, candidatesForGameDir } = require('./core/store');
 const paths = require('./core/paths');
 const versionsApi = require('./core/versions');
 const launcher = require('./core/launcher');
@@ -230,9 +230,19 @@ function gameDir() {
   return dir;
 }
 
+// 目录里有几个版本实例（损坏的也算，玩家在界面上能看到它）
+function versionCountOf(dir) {
+  try {
+    return fs.readdirSync(path.join(dir, 'versions'), { withFileTypes: true }).filter((e) => e.isDirectory()).length;
+  } catch (_) {
+    return 0;
+  }
+}
+
 function ok(data) {
   return { ok: true, data };
 }
+
 function fail(err) {
   return { ok: false, error: err && err.message ? err.message : String(err) };
 }
@@ -352,40 +362,87 @@ function assetStatus(dir, mcVersion) {
   }
 }
 
-// 盯住游戏自己的 latest.log：出现材质图集/声音引擎初始化，就大致说明已经进到主界面
-// 这样黑屏期间玩家看到的是"正在加载 → 已进入游戏"，而不是一直干等
-function watchGameReady(rootDir, versionId) {
+// 盯住游戏自己的 latest.log 判断"真的能玩了"。
+// 两个坑必须避开：
+//   1. latest.log 是上一次启动留下的，直接从头读会 2 秒就误报"已进入游戏"；
+//   2. 声音引擎/材质图集初始化完才是主菜单可交互，光看进程活着没用。
+// 所以：只读本次启动之后新写入的内容，并且等"会话开始 + 声音 + 图集"都出现。
+function watchGameReady(rootDir, versionId, options = {}) {
   const file = path.join(rootDir, 'logs', 'latest.log');
-  const deadline = Date.now() + 180000;
-  let base = -1;
+  const launchTime = options.since || Date.now();
+  const minDelay = options.minDelay == null ? 6000 : options.minDelay;
+  const isDone = options.isDone || (() => false);
+  const deadline = launchTime + 180000;
+  let base = -1; // 已经读到第几个字节
+  let sawSession = false;
+  let soundReady = false;
+  let atlasReady = false;
+  let createdCount = 0;
+  let readyAt = 0;
+  let lastStage = '';
   let finished = false;
   const stop = () => {
     if (finished) return;
     finished = true;
     clearInterval(timer);
   };
+  const notifyStage = (detail) => {
+    if (detail === lastStage) return;
+    lastStage = detail;
+    sendEvent({ type: 'launch-stage', versionId, stage: 'boot', text: detail, detail: '' });
+  };
   const timer = setInterval(() => {
     if (finished) return;
+    if (isDone()) {
+      stop();
+      return;
+    }
     if (Date.now() > deadline || !launcher.runningIds().includes(versionId)) {
       stop();
       return;
+    }
+    let stat = null;
+    try {
+      stat = fs.statSync(file);
+    } catch (_) {
+      return; // 游戏还没开始写日志
     }
     let buf = null;
     try {
       buf = fs.readFileSync(file);
     } catch (_) {
-      return; // 游戏还没开始写日志
+      return;
     }
-    if (base < 0 || buf.length < base) base = 0;
+    if (base < 0) {
+      // 第一次读：文件还是旧的（早于本次启动）就跳过历史内容，只等新写入
+      base = stat.mtimeMs < launchTime - 1000 ? buf.length : 0;
+    }
+    if (buf.length < base) base = 0; // 日志被游戏重写（新一次会话）
+    if (buf.length === base) return;
     const tail = buf.subarray(base).toString('utf8');
     base = buf.length;
-    if (/Sound engine started|Created: \d+x\d+ .*atlas|Backend library: LWJGL/i.test(tail)) {
-      stop();
-      sendEvent({ type: 'launch-ready', versionId });
+    if (/Setting user:|Backend library: LWJGL/i.test(tail)) sawSession = true;
+    if (/Sound engine started/i.test(tail)) soundReady = true;
+    // 材质图集行有几种写法：Created: 1024x512x4 minecraft:textures/atlas/blocks.png-atlas
+    if (/Created: \d+x\d+(?:x\d+)?\s+\S*atlas/i.test(tail)) atlasReady = true;
+    createdCount += (tail.match(/Created: /g) || []).length;
+    const elapsed = Date.now() - launchTime;
+    if (sawSession && !soundReady) notifyStage(`游戏已接管日志，正在初始化渲染（${Math.round(elapsed / 1000)} 秒）`);
+    else if (soundReady && !atlasReady) notifyStage('声音引擎已就绪，正在加载材质与界面');
+    // 主菜单可交互：声音引擎起来 + 图集建好（老版本没有 atlas 行时，用多条 Created 兜底）
+    const condReady = sawSession && soundReady && (atlasReady || createdCount >= 4) && elapsed >= minDelay;
+    if (condReady) {
+      // 条件刚满足时再稳 1.5 秒，避免图集刚建好、主菜单还没画出来就宣布"已进入游戏"
+      if (!readyAt) readyAt = Date.now();
+      if (Date.now() - readyAt >= 1500) {
+        stop();
+        sendEvent({ type: 'launch-ready', versionId });
+      }
     }
-  }, 1200);
+  }, 1000);
   return stop;
 }
+
 
 function listSkins() {  const dirs = [skinDir(), path.join(app.getPath('userData'), 'skins')];
   const seen = new Set();
@@ -506,15 +563,20 @@ async function autoLoginOnStart() {
 const handlers = {
   'app:info': wrap(() => {
     const store = getStore();
+    const mine = new Set(launcher.status().map((item) => item.pid));
+    // 这里用缓存结果，首页首屏不为查进程而卡住；界面随后会用 processes:list 补一次
+    const external = launcher.cachedGameProcesses(gameDir()).filter((p) => !mine.has(p.pid));
     return {
       version: app.getVersion(),
       gameDir: gameDir(),
+      gameDirPrev: store.get('gameDirPrev') || '',
       userData: app.getPath('userData'),
       platform: `${process.platform} ${os.arch()}`,
       hostname: os.hostname(),
       totalMem: Math.round(os.totalmem() / 1024 / 1024),
       store: store.data,
       running: launcher.runningIds(),
+      external,
       ips: linkup.localIPv4List(),
     };
   }),
@@ -553,6 +615,60 @@ const handlers = {
     return { canceled: false, path: res.filePaths[0] };
   }),
   'settings:detect-game-dir': wrap(() => ({ detected: detectGameDir(), current: gameDir() })),
+
+  /* --------------------------- 游戏目录：显式可见地切换 --------------------------- */
+  // 当前目录、上一次目录、其它探测到的目录（各自有几个版本），界面拿去直接展示
+  'game:dirs': wrap(() => {
+    const current = gameDir();
+    const prev = getStore().get('gameDirPrev') || '';
+    const info = (dir) => {
+      if (!dir) return null;
+      const root = resolveGameRoot(dir);
+      return { path: root, count: versionCountOf(root), exists: fs.existsSync(root) };
+    };
+    const others = [];
+    for (const candidate of candidatesForGameDir()) {
+      const root = resolveGameRoot(candidate);
+      const resolved = path.resolve(root);
+      if (resolved === path.resolve(current)) continue;
+      if (prev && resolved === path.resolve(prev)) continue;
+      const count = versionCountOf(root);
+      if (count <= 0) continue;
+      if (others.some((item) => path.resolve(item.path) === resolved)) continue;
+      others.push({ path: root, count });
+    }
+    others.sort((a, b) => b.count - a.count);
+    const previous = prev && fs.existsSync(prev) ? { path: prev, count: versionCountOf(prev) } : null;
+    return { current: info(current), previous, others };
+  }),
+  // 切换前把"从哪来、到哪去、各有多少版本"一起返回，界面弹确认框用真实数据
+  'game:dir-info': wrap(({ dir }) => {
+    if (!dir) throw new Error('没有指定目录');
+    const root = resolveGameRoot(dir);
+    return { path: root, count: versionCountOf(root), exists: fs.existsSync(root) };
+  }),
+  'game:switch-dir': wrap(({ dir }) => {
+    if (!dir) throw new Error('没有指定目录');
+    const before = { path: gameDir(), count: versionCountOf(gameDir()) };
+    const dest = resolveGameRoot(dir);
+    const after = { path: dest, count: versionCountOf(dest) };
+    if (path.resolve(dest) === path.resolve(before.path)) return { changed: false, before, after };
+    if (!fs.existsSync(dest)) throw new Error(`这个目录不存在：${dest}`);
+    getStore().patch({ gameDir: dest, gameDirPrev: before.path });
+    missingCache.clear();
+    return { changed: true, before, after };
+  }),
+  // 切错了能一键回到上一次的目录
+  'game:restore-dir': wrap(() => {
+    const prev = getStore().get('gameDirPrev') || '';
+    if (!prev) throw new Error('没有可以恢复的上一次目录');
+    if (!fs.existsSync(prev)) throw new Error(`上一次的目录已经不在了：${prev}`);
+    const before = { path: gameDir(), count: versionCountOf(gameDir()) };
+    const dest = resolveGameRoot(prev);
+    getStore().patch({ gameDir: dest, gameDirPrev: before.path });
+    missingCache.clear();
+    return { changed: true, before, after: { path: dest, count: versionCountOf(dest) } };
+  }),
 
   /* --------------------- 离线安装包首次启动向导 --------------------- */
   'setup:status': wrap(() => {
@@ -665,15 +781,23 @@ const handlers = {
     };
   }),
 
-  'versions:list': wrap(() => {
+  'versions:list': wrap(async () => {
     const dir = gameDir();
     const settings = getStore().data;
     const running = launcher.status();
+    const mine = new Set(running.map((item) => item.pid));
+    let external = [];
+    try {
+      external = (await launcher.listGameProcesses(dir)).filter((p) => !mine.has(p.pid));
+    } catch (_) {
+      external = [];
+    }
     const list = versionsApi.scanVersions(dir);
     return list.map((info) => {
       const modCount = info.corrupted ? 0 : countJars(info.modsDir);
       const runningNow = running.some((item) => item.id === info.id);
-      if (info.corrupted) return { ...info, modCount, running: runningNow };
+      const externalNow = external.find((p) => p.versionId === info.id) || null;
+      if (info.corrupted) return { ...info, modCount, running: runningNow, external: externalNow };
       // 用合并后的完整版本描述算一遍缺失依赖，界面可以直接提示"缺 N 个依赖"
       let mtime = 0;
       try {
@@ -700,6 +824,7 @@ const handlers = {
         missingError: cached.error || '',
         modCount,
         running: runningNow,
+        external: externalNow,
       };
     });
   }),
@@ -804,6 +929,22 @@ const handlers = {
     if (launcher.status().some((item) => item.id === id)) {
       throw new Error(`${id} 已经在运行中，先点「停止游戏」再启动（不用关启动器重开）`);
     }
+    // 强退启动器后游戏可能还在后台跑：这种"外部进程"不在内存表里，
+    // 光靠 launcher.status() 拦不住，会双开并让存档被 session.lock 占住。
+    const minePids = new Set(launcher.status().map((item) => item.pid));
+    let externalClash = null;
+    try {
+      const external = (await launcher.listGameProcesses(gameDir())).filter((p) => !minePids.has(p.pid));
+      externalClash = external.find((p) => p.versionId === id || (!p.isolated && !p.versionId)) || null;
+    } catch (_) {
+      /* 拿不到进程列表就不拦，按老逻辑走 */
+    }
+    if (externalClash) {
+      throw new Error(
+        `检测到 ${externalClash.versionId || id} 已经在后台运行（PID ${externalClash.pid}，不是这次启动器的进程）。` +
+          '先把那个游戏窗口关掉；如果窗口已经找不到了，点下面的「结束这个进程」。结束之后等 5–10 秒再启动，存档不会被写坏。',
+      );
+    }
     // 内存填错（多打一个零之类）时先拦下来，别让游戏窗口闪一下就没了
     const totalMB = Math.round(os.totalmem() / 1024 / 1024);
     const memSetting = settings.memoryAuto ? memoryHint.recommend() : settings.memory || {};
@@ -877,12 +1018,31 @@ const handlers = {
     }
     const startedAt = Date.now();
     let stopReadyWatch = null;
+    // 判断"能不能玩了"：进程 stdout 是最及时的来源，latest.log 只是兜底。
+    // 两个来源共用同一套标记，随便哪个先到都算数，且只发一次 launch-ready。
+    const readyState = { fired: false, session: false, sound: false, atlas: false, created: 0 };
+    const fireReady = () => {
+      if (readyState.fired) return;
+      // 刚起进程就报"已进入游戏"没有意义，至少等几秒
+      if (Date.now() - startedAt < 6000) return;
+      readyState.fired = true;
+      sendEvent({ type: 'launch-ready', versionId: id });
+    };
+    const trackReady = (line) => {
+      if (readyState.fired || !line) return;
+      if (/Setting user:|Backend library: LWJGL/i.test(line)) readyState.session = true;
+      if (/Sound engine started/i.test(line)) readyState.sound = true;
+      if (/Created: \d+x\d+(?:x\d+)?\s+\S*atlas/i.test(line)) readyState.atlas = true;
+      if (/Created: /.test(line)) readyState.created += 1;
+      if (readyState.session && readyState.sound && (readyState.atlas || readyState.created >= 4)) fireReady();
+    };
     const result = await launcher.launch(gameDir(), id, {
       settings,
       account: launchAccount,
       onStage: (payload) => sendEvent({ type: 'launch-stage', versionId: id, ...payload }),
       onLog: ({ stream, line }) => {
         writeLog(`[${stream}] ${line}`);
+        trackReady(String(line || ''));
         sendEvent({ type: 'launch-log', versionId: id, stream, line });
       },
       onExit: (code) => {
@@ -921,7 +1081,7 @@ const handlers = {
     writeLog(`=== 模组 ${result.modCount} 个（${result.modsDir}），内存 ${result.memory.min}–${result.memory.max} MB ===`);
     // 盯住游戏自己的 latest.log，等它真正进到主界面再告诉界面"已就绪"，
     // 这样黑屏期间玩家能看到"正在加载 / 已进入游戏"而不是干等
-    stopReadyWatch = watchGameReady(result.gameRoot, id);
+    stopReadyWatch = watchGameReady(result.gameRoot, id, { since: startedAt, isDone: () => readyState.fired });
     getStore().patch({ lastVersionId: id });
     getStore().pushNotification({
       title: '游戏已启动',
@@ -961,6 +1121,13 @@ const handlers = {
     if (stopped) intentionalStops.add(id);
     return stopped;
   }),
+  // 外部进程：以前没启动器什么事，现在界面要能看见并处理，双开和存档锁定才不会莫名其妙
+  'processes:list': wrap(async () => {
+    const mine = new Set(launcher.status().map((item) => item.pid));
+    const external = (await launcher.listGameProcesses(gameDir())).filter((p) => !mine.has(p.pid));
+    return { gameDir: gameDir(), running: launcher.status(), external };
+  }),
+  'processes:kill': wrap(({ pid }) => ({ pid, killed: launcher.killProcess(pid) })),
   // 供界面恢复"正在运行"状态（重开启动器 / 强退游戏后自检）
   'launch:status': wrap(() =>
     launcher.status().map((item) => ({
@@ -1434,9 +1601,23 @@ const handlers = {
     } catch (_) {
       /* ignore */
     }
+    // 当前版本的模组数按"这个版本实际会加载的 mods 目录"算，
+    // 和版本列表、启动确认框、资源面板保持同一个数
+    const lastVersionId = getStore().get('lastVersionId') || '';
+    let lastModCount = 0;
+    if (lastVersionId) {
+      try {
+        lastModCount = countJars(content.resolveDir(gameDir(), 'mods', lastVersionId));
+      } catch (_) {
+        lastModCount = 0;
+      }
+    }
     return {
       versionCount,
       modCount,
+      lastVersionId,
+      lastModCount,
+      gameDir: gameDir(),
       rss: Math.round(mem.rss / 1024 / 1024),
       freeMem: Math.round(os.freemem() / 1024 / 1024),
       totalMem: Math.round(os.totalmem() / 1024 / 1024),

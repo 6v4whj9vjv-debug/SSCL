@@ -103,7 +103,7 @@ function corruptedVersion(versionDir, folderName, jsonPath, error) {
     size: fs.existsSync(jarPath) ? fs.statSync(jarPath).size : 0,
     jsonSize: 0,
     isolated: false,
-    modsDir: path.join(path.dirname(versionDir), 'mods'),
+    modsDir: path.join(path.dirname(path.dirname(versionDir)), 'mods'),
     isInstalled: false,
     corrupted: true,
     error,
@@ -154,7 +154,9 @@ function readVersion(versionDir, folderName) {
     size: fs.existsSync(jarPath) ? fs.statSync(jarPath).size : 0,
     jsonSize: stats.size,
     isolated,
-    modsDir: path.join(isolated ? versionDir : path.dirname(versionDir), 'mods'),
+    // 共用 mods 在游戏根目录：versions/<id> 的上两级才是 .minecraft，
+    // 只上跳一级会得到 versions/mods（不存在的目录），模组数就会显示成 0
+    modsDir: path.join(isolated ? versionDir : path.dirname(path.dirname(versionDir)), 'mods'),
     isInstalled: fs.existsSync(jarPath) || Boolean(json.inheritsFrom),
     raw: json,
   };

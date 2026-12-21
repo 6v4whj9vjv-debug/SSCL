@@ -218,7 +218,7 @@ function renderShell() {
     ? state.versions
         .map((v) => {
           const mc = v.mc && v.mc !== v.id ? ` · MC ${v.mc}` : '';
-          const mode = v.isolated ? '独立 mods' : '共用 mods';
+          const mode = v.isolated ? '独立模组' : '共用模组';
           return `<option value="${esc(v.id)}" ${v.id === state.versionId ? 'selected' : ''}>${esc(v.id + mc)} · ${esc(mode)}</option>`;
         })
         .join('')
@@ -316,7 +316,7 @@ function hintFor(type) {
       ? 'CurseForge 的整合包是 manifest.json 格式，暂不能自动安装；切回 Modrinth 源可以一键装整合包。'
       : '整合包会安装为一个独立版本（版本隔离），装好后去「游戏版本」直接启动；Forge / NeoForge 整合包需要先自行装好对应加载器。上面的版本下拉用于挑整合包支持的游戏版本。';
   }
-  if (type === 'mod') return '上面的「游戏版本」只用来筛选资源（可以挑还没装的新版本）；真正装到哪里看「安装到」后面的实例：独立 mods 的版本只影响自己，共用的版本会进游戏根目录 mods（所有版本都看得到）。';
+  if (type === 'mod') return '上面的「游戏版本」只用来筛选资源（可以挑还没装的新版本）；真正装到哪里看「安装到」后面的实例：独立模组的版本只影响自己，共用的版本会进游戏根目录 mods（所有版本都看得到）。';
   if (type === 'shader') return '光影包会装到所选实例的 shaderpacks 文件夹，装好后在游戏「选项 → 视频设置 → 光影」里选择。';
   if (type === 'resourcepack') return '资源包会装到所选实例的 resourcepacks 文件夹，在游戏「选项 → 资源包」里启用。';
   if (type === 'world') return '世界/地图会解压到所选实例的 saves 文件夹，进游戏「单人游戏」就能看到。来源为 CurseForge。';
@@ -361,7 +361,7 @@ function renderTarget() {
   const targetMc = picked ? picked.mc : '';
   const mismatch = targetMc && state.gameVersion && targetMc !== state.gameVersion;
   box.innerHTML = `→ <span class="selectable">${esc(state.modsDir || '-')}</span> · ${
-    state.isolated ? '独立 mods（只给这个版本用）' : '模组和存档跟别的版本共用（所有版本都生效）'
+    state.isolated ? '独立模组（只给这个版本用）' : '共用模组（所有版本一起生效）'
   }${mismatch ? ` <span class="tag" style="color:#f0c37c;border-color:rgba(240,195,124,.3);background:rgba(240,195,124,.12)">注意：筛选的是 ${esc(state.gameVersion)}，该实例是 ${esc(targetMc)}</span>` : ''}`;
 }
 
@@ -500,7 +500,7 @@ async function installProject(hit) {
         <div class="kv"><span>项目</span><span>${esc(hit.title || hit.name || hit.id)}</span></div>
         <div class="kv"><span>目标实例</span><span>${esc(state.versionId || '（未选择）')}${picked && picked.mc ? ` · MC ${esc(picked.mc)}` : ''}</span></div>
         <div class="kv"><span>落点文件夹</span><span class="mono selectable">${esc(dir || '未确定')}</span></div>
-        <div class="kv"><span>是否影响其他版本</span><span>${state.isolated ? '不影响：这个实例有独立 mods 和存档' : '会影响：模组放在游戏根目录，所有版本共用'}</span></div>
+        <div class="kv"><span>是否影响其他版本</span><span>${state.isolated ? '不影响：这个实例有独立模组和存档' : '会影响：模组放在游戏根目录，所有版本共用'}</span></div>
         <div class="kv"><span>装完后的数量</span><span>大约 ${Number(count) || 0} → ${(Number(count) || 0) + 1} 个</span></div>
       </div>`,
       footer: `<button class="btn ghost" data-cancel>取消</button><button class="btn primary" data-ok>${icon('download')}开始安装</button>`,

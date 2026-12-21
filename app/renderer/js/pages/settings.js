@@ -23,15 +23,15 @@ export async function mount(container, ctx) {
         <div class="panel">
           <div class="panel-head"><h3>游戏目录</h3></div>
           <div class="pad">
-            <div class="field"><label>当前 .minecraft 目录</label>
-              <input class="input" value="${esc(settings.gameDir)}" readonly>
-              <span class="hint">版本、模组、资源包、存档都从这里读取</span>
+            <div class="gd-now">
+              <div class="gd-label">当前读取的游戏目录（${stats.versionCount} 个版本）</div>
+              <div class="gd-path mono selectable">${esc(settings.gameDir)}</div>
             </div>
             <div class="inline-actions mt-14">
-              <button class="btn" id="stChoose">${icon('folderOpen')}选择目录</button>
-              <button class="btn" id="stDetect">${icon('refresh')}自动检测</button>
+              <button class="btn" id="stDirSwitch">${icon('folderOpen')}切换 / 恢复目录</button>
               <button class="btn ghost" id="stOpen">打开目录</button>
             </div>
+            <span class="hint" style="display:block;margin-top:10px">版本、模组、资源包、存档都从这里读取。切换只改读取位置，不会移动或删除文件，随时能恢复上一次。</span>
           </div>
         </div>
 
@@ -102,7 +102,7 @@ export async function mount(container, ctx) {
             <div class="kv"><span>运行环境</span><span>Electron · Windows</span></div>
             <div class="kv"><span>配置目录</span><span class="selectable" style="max-width:260px">${esc(ctx.appInfo ? ctx.appInfo.userData : '')}</span></div>
             <div class="kv"><span>已安装版本</span><span>${stats.versionCount} 个</span></div>
-            <div class="kv"><span>模组数量</span><span>${stats.modCount} 个</span></div>
+            <div class="kv"><span>当前版本模组</span><span>${stats.lastModCount || 0} 个</span></div>
             <div class="inline-actions mt-14">
               <button class="btn" id="stConfigDir">打开配置目录</button>
               <button class="btn ghost" id="stGameDir">打开游戏目录</button>
@@ -135,22 +135,15 @@ export async function mount(container, ctx) {
       toast(on ? '启动过渡动画已开启' : '启动过渡动画已关闭', 'ok', 2000);
     });
 
-    $('#stChoose', container).addEventListener('click', async () => {
-      const res = await call('settings:choose-dir');
-      if (res.canceled) return;
-      settings = await call('settings:patch', { gameDir: res.path });
-      stats = await call('system:stats');
-      toast('游戏目录已切换', 'ok');
-      render();
-    });
-    $('#stDetect', container).addEventListener('click', async () => {
-      const res = await call('settings:detect-game-dir');
-      toast(`检测到：${res.detected}`, 'info', 3200);
-      if (res.detected && res.detected !== res.current) {
-        settings = await call('settings:patch', { gameDir: res.detected });
-        stats = await call('system:stats');
-        render();
-      }
+    $('#stDirSwitch', container).addEventListener('click', async () => {
+      const { openGameDirDialog } = await import('../dirdialog.js');
+      openGameDirDialog({
+        onChanged: async () => {
+          settings = await call('settings:get');
+          stats = await call('system:stats');
+          render();
+        },
+      });
     });
     $('#stOpen', container).addEventListener('click', () => call('app:open-path', { target: settings.gameDir }));
     $('#stGameDir', container).addEventListener('click', () => call('app:open-path', { target: settings.gameDir }));
