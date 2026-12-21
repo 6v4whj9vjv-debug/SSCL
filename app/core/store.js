@@ -83,20 +83,76 @@ function detectGameDir() {
   return resolveGameRoot(candidates[0]);
 }
 
-// 默认目录对齐：只在"上次玩的实例确实在另一个目录里"时才换，避免两个目录互相抢。
-// 单纯"另一个目录里有个更新的文件夹"只作为界面提示，不自动切。
-function alignToRecentVersion(currentDir, lastVersionId) {
-  if (!lastVersionId) return '';
-  const current = path.resolve(currentDir || '');
-  if (fs.existsSync(path.join(current, 'versions', lastVersionId))) return '';
-  for (const dir of candidatesForGameDir()) {
-    const root = resolveGameRoot(dir);
-    const resolved = path.resolve(root);
-    if (resolved === current) continue;
-    if (versionsCount(root) <= 0) continue;
-    if (fs.existsSync(path.join(resolved, 'versions', lastVersionId))) return resolved;
+// 首次启动的目录选择：扫描本机能找到的游戏目录（各盘 .minecraft、常见启动器目录、启动器旁边），
+// 每个目录带上实例数，交给玩家自己挑一次。不再靠"猜哪个像最近的实例"来回切。
+const SKIP_DIRS = new Set([
+  'windows',
+  '$recycle.bin',
+  'program files',
+  'program files (x86)',
+  'programdata',
+  'system volume information',
+  'recovery',
+  'perflogs',
+  'msocache',
+  '$windows.~bt',
+  '$windows.~ws',
+  'windows.old',
+]);
+
+function driveRoots() {
+  const roots = [];
+  for (let code = 67; code <= 90; code += 1) {
+    const root = `${String.fromCharCode(code)}:\\`;
+    try {
+      if (fs.existsSync(root)) roots.push(root);
+    } catch (_) {
+      /* 没权限/没插盘的盘符跳过 */
+    }
   }
-  return '';
+  return roots;
+}
+
+function scanGameDirs() {
+  const seen = new Map();
+  const add = (dir, origin) => {
+    if (!dir) return;
+    let root = '';
+    try {
+      if (!fs.existsSync(dir)) return;
+      root = resolveGameRoot(dir);
+    } catch (_) {
+      return;
+    }
+    const key = path.resolve(root).toLowerCase();
+    if (seen.has(key)) return;
+    const count = versionsCount(root);
+    if (count < 0) return;
+    seen.set(key, { path: root, count, origin });
+  };
+
+  for (const dir of candidatesForGameDir()) add(dir, '常见位置');
+  for (const drive of driveRoots()) {
+    add(path.join(drive, '.minecraft'), '磁盘根目录');
+    add(path.join(drive, '我的世界', '.minecraft'), '常见命名');
+    add(path.join(drive, 'Minecraft', '.minecraft'), '常见命名');
+    add(path.join(drive, 'mc', '.minecraft'), '常见命名');
+    add(path.join(drive, 'HMCL', '.minecraft'), '常见启动器目录');
+    add(path.join(drive, 'PCL', '.minecraft'), '常见启动器目录');
+    add(path.join(drive, '我的世界'), '常见命名');
+    add(path.join(drive, 'Minecraft'), '常见命名');
+    // 磁盘一级子目录里的 .minecraft（跳过系统目录，避免扫 C:\Windows 这种）
+    try {
+      for (const entry of fs.readdirSync(drive, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+        add(path.join(drive, entry.name, '.minecraft'), '磁盘一级目录');
+      }
+    } catch (_) {
+      /* 读不了这个盘就跳过 */
+    }
+  }
+  return [...seen.values()].sort((a, b) => b.count - a.count || a.path.localeCompare(b.path));
 }
 
 // 默认更新源：本项目自己的 GitHub Releases
@@ -105,6 +161,8 @@ const DEFAULT_UPDATE_SOURCE = 'https://github.com/6v4whj9vjv-debug/SSCL';
 const defaults = () => ({
   gameDir: detectGameDir(),
   gameDirPicked: false,
+  // 玩家在「先选一个游戏目录」里选定过一次的时间戳：有值就不再自动切换，也不再弹选择
+  gameDirPickedAt: 0,
   // 上一次用过的游戏目录：切错了能一键回来，避免"一键把自己的东西变没了"
   gameDirPrev: '',
   // 自动对齐目录时留下的一句话，第一次进首页提示玩家（可一键恢复）
@@ -124,6 +182,10 @@ const defaults = () => ({
   bgIntensity: 1,
   splash: true,
   launchAnimation: true,
+  // 点「开始游戏」就直接启动，不再弹一次「确认启动」；玩家想留确认可以在默认配置里打开
+  launchConfirm: false,
+  // 启动后直接进入上次的存档（1.20+ 的 quickPlay），一次点击就能玩
+  quickPlay: true,
   // 切到后台不暂停：默认开启（拍图/挂机不被暂停），首次改写会备份 options.txt
   pauseOnLostFocus: true,
   acrylic: true,
@@ -192,9 +254,9 @@ class Store {
       merged.update = { ...(merged.update || {}), source: DEFAULT_UPDATE_SOURCE };
       this.needsSave = true;
     }
-    // 老版本默认值会跳到上一级目录，导致界面看不到启动器旁边的 .minecraft；
-    // 但玩家正在用的目录只要还有版本，就绝不能悄悄换掉（换了他的东西就像"消失"了）。
-    if (!parsed || !parsed.gameDirPicked) {
+    // 目录只在"保存的那个已经不存在或没有版本"时才重新探测；
+    // 玩家选过之后（gameDirPicked）绝不再自动切换，换目录一律由玩家在界面上确认。
+    if (!parsed || (!parsed.gameDirPicked && !parsed.gameDirPickedAt)) {
       const saved = merged.gameDir || '';
       const savedCount = saved ? versionsCount(resolveGameRoot(saved)) : -1;
       if (savedCount <= 0) {
@@ -202,16 +264,6 @@ class Store {
         if (detected && path.resolve(detected) !== path.resolve(saved)) {
           merged.gameDir = detected;
           merged.gameDirPrev = saved || merged.gameDirPrev;
-          this.needsSave = true;
-        }
-      } else {
-        // 目录里已经有版本，但玩家最近装/玩的实例在另一个目录：默认对齐到那个目录，
-        // 同时把原来的目录记进 gameDirPrev，一键就能切回来（不再"默认开成别的整合包"）
-        const aligned = alignToRecentVersion(merged.gameDir, merged.lastVersionId);
-        if (aligned && path.resolve(aligned) !== path.resolve(merged.gameDir)) {
-          merged.gameDirPrev = merged.gameDir;
-          merged.gameDir = aligned;
-          merged.gameDirAutoNote = `已按你最近的实例把游戏目录切到 ${aligned}，原目录已记住，可以一键恢复`;
           this.needsSave = true;
         }
       }
@@ -223,8 +275,8 @@ class Store {
         this.needsSave = true;
       }
     }
-    // 自动对齐的提示只在"当前目录确实是它写的那一个"时才保留，避免过期文案一直挂着
-    if (merged.gameDirAutoNote && !String(merged.gameDirAutoNote).includes(merged.gameDir)) {
+    // 旧版本留下的"已自动切换目录"提示不再使用，读到就清掉
+    if (merged.gameDirAutoNote) {
       merged.gameDirAutoNote = '';
       this.needsSave = true;
     }
@@ -293,4 +345,4 @@ function getStore() {
   return store;
 }
 
-module.exports = { getStore, detectGameDir, resolveGameRoot, candidatesForGameDir, versionsCount };
+module.exports = { getStore, detectGameDir, resolveGameRoot, candidatesForGameDir, versionsCount, scanGameDirs };

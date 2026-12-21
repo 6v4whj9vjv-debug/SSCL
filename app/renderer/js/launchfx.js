@@ -15,12 +15,27 @@ const STEPS = [
 let runningCard = null;
 let runningTimer = null;
 let currentVersionId = '';
+// 运行卡片上"一直在变"的那行：阶段文案 + 已等待秒数，黑屏五十秒也不会一动不动
+const cardState = { stage: '', since: 0, ready: false, info: '' };
 
 function fmtElapsed(ms) {
   const total = Math.max(0, Math.floor(ms / 1000));
   const mm = String(Math.floor(total / 60)).padStart(2, '0');
   const ss = String(total % 60).padStart(2, '0');
   return `${mm}:${ss}`;
+}
+
+function renderCardSub() {
+  if (!runningCard || !runningCard.isConnected) return;
+  const sub = runningCard.querySelector('#rcSub');
+  if (!sub) return;
+  if (cardState.ready && !cardState.stage) {
+    sub.innerHTML = `已进入游戏 · ${esc(cardState.info)}`;
+    return;
+  }
+  const seconds = Math.max(0, Math.floor((Date.now() - cardState.since) / 1000));
+  const stage = cardState.stage || '正在启动游戏（黑屏属于正常）';
+  sub.innerHTML = `${esc(stage)} · 已等待 ${seconds} 秒`;
 }
 
 export function clearRunningCard() {
@@ -36,36 +51,41 @@ export function clearRunningCard() {
 // 运行中卡片上的状态行：进存档进度也显示在这里，玩家不用盯着黑屏猜
 export function updateRunningCard({ text, progress } = {}) {
   if (!runningCard || !runningCard.isConnected) return;
-  const sub = runningCard.querySelector('#rcSub');
-  if (sub && text) sub.innerHTML = esc(text);
+  if (text) cardState.stage = text;
   if (progress != null) {
     let bar = runningCard.querySelector('.rc-progress');
     if (!bar) {
       bar = document.createElement('div');
       bar.className = 'rc-progress';
       bar.innerHTML = '<i></i>';
+      const sub = runningCard.querySelector('#rcSub');
       if (sub && sub.parentNode) sub.parentNode.insertBefore(bar, sub.nextSibling);
     }
     const fill = bar.querySelector('i');
     if (fill) fill.style.width = `${Math.max(0, Math.min(100, Number(progress) || 0))}%`;
   }
+  renderCardSub();
 }
 
 export function showRunningCard({ versionId, startedAt, modCount, memory, pid, ready }) {
   clearRunningCard();
   currentVersionId = versionId;
   const since = startedAt || Date.now();
+  cardState.since = since;
+  cardState.ready = Boolean(ready);
+  cardState.stage = ready ? '' : '正在启动游戏（黑屏属于正常）';
   const card = document.createElement('div');
   card.className = 'run-card';
   const infoLine = `${modCount != null ? `${modCount} 个模组` : '模组数量未知'}${memory ? ` · 内存 ${memory.min}–${memory.max} MB` : ''}${pid ? ` · PID ${pid}` : ''}`;
   card.dataset.info = infoLine;
+  cardState.info = infoLine;
   card.innerHTML = `
     <div class="rc-head">
       <span class="rc-dot"></span>
       <b>${esc(versionId)}</b>
       <span class="rc-time" id="rcTime">00:00</span>
     </div>
-    <div class="rc-sub" id="rcSub">${ready ? `已进入游戏 · ${esc(infoLine)}` : `游戏正在加载（黑屏属于正常）<br>${esc(infoLine)}`}</div>
+    <div class="rc-sub" id="rcSub"></div>
     <div class="rc-actions">
       <button class="btn sm" data-rc-log>查看日志</button>
       <button class="btn sm danger" data-rc-stop>停止游戏</button>
@@ -73,10 +93,12 @@ export function showRunningCard({ versionId, startedAt, modCount, memory, pid, r
     </div>`;
   document.body.appendChild(card);
   runningCard = card;
+  renderCardSub();
 
   const timeEl = card.querySelector('#rcTime');
   const tick = () => {
     if (timeEl) timeEl.textContent = fmtElapsed(Date.now() - since);
+    renderCardSub();
   };
   tick();
   runningTimer = setInterval(tick, 1000);
@@ -143,8 +165,9 @@ onEvent((event) => {
     return;
   }
   if (event.type === 'launch-ready' && runningCard) {
-    const sub = runningCard.querySelector('#rcSub');
-    if (sub) sub.textContent = `已进入游戏 · ${runningCard.dataset.info || ''}`;
+    cardState.ready = true;
+    cardState.stage = '';
+    renderCardSub();
   }
 });
 
@@ -238,6 +261,8 @@ async function askLaunch({ version, modCount, memory, gameDir }) {
 /* ------------------------------- 启动流程 ------------------------------- */
 
 export async function launchWithAnimation(version, { accountName } = {}) {
+  // 启动前先把焦点从输入框里放掉：输入法不会跟着窗口切过去，键盘也不会被吸住
+  if (document.activeElement && typeof document.activeElement.blur === 'function') document.activeElement.blur();
   const settings = await call('settings:get');
   const memory = settings.memory || { min: 1024, max: 4096 };
   let modCount = version.modCount;
@@ -388,7 +413,9 @@ export async function launchWithAnimation(version, { accountName } = {}) {
     clearInterval(barTimer);
     bar.style.width = '94%';
     markStep('boot', '正在加载游戏内容');
-    hint.textContent = '游戏正在加载，黑屏属于正常，通常 10–30 秒';
+    hint.textContent = result.quickPlay
+      ? `游戏正在启动，直接进入上次的存档「${result.quickPlay}」`
+      : '游戏正在加载，黑屏属于正常，通常 10–30 秒';
     cancelBtn.textContent = '停止游戏';
     minimizeBtn.style.display = '';
     appendLog(`游戏进程已启动（PID ${result.pid}）`, 'l-ok');

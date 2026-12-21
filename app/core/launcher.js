@@ -287,6 +287,10 @@ function buildLaunch(gameDir, versionId, options = {}) {
   // 整合包实例使用版本隔离：模组/存档/配置都放在版本目录里，避免污染其他版本
   const gameRoot = gameContent.isIsolated(gameDir, versionId) ? dir : gameDir;
   const javaRequired = info.javaRequired || (json.javaVersion && json.javaVersion.majorVersion) || 21;
+  // MC 的 --width/--height 是屏幕坐标，按显示缩放换算后才是玩家看到的实际窗口大小
+  const windowScale = Number(settings.windowScale) > 1 ? Number(settings.windowScale) : 1;
+  const wantWidth = Math.round(((settings.window && settings.window.width) || 1280) * windowScale);
+  const wantHeight = Math.round(((settings.window && settings.window.height) || 800) * windowScale);
   const replacements = {
     auth_player_name: account.name,
     version_name: versionId,
@@ -308,8 +312,8 @@ function buildLaunch(gameDir, versionId, options = {}) {
     classpath: classpathEntries.join(';'),
     classpath_separator: ';',
     library_directory: path.join(gameDir, 'libraries'),
-    resolution_width: String((settings.window && settings.window.width) || 1280),
-    resolution_height: String((settings.window && settings.window.height) || 800),
+    resolution_width: String(wantWidth),
+    resolution_height: String(wantHeight),
     primary_jar: clientJar,
   };
 
@@ -343,6 +347,10 @@ function buildLaunch(gameDir, versionId, options = {}) {
   if (!jvmArgs.some((a) => a === '-cp' || a === '-classpath')) {
     jvmArgs.push('-Djava.library.path=' + nativesDir);
     jvmArgs.push('-cp', replacements.classpath);
+  }
+  // 一次点击进世界：1.20+ 支持 --quickPlaySingleplayer，直接进上次玩的存档
+  if (options.quickPlay) {
+    gameArgs.push('--quickPlaySingleplayer', String(options.quickPlay));
   }
 
   const memorySource = settings.memoryAuto ? memoryHint.recommend() : settings.memory;
@@ -422,8 +430,8 @@ async function pickJava(requiredMajor, preferred) {
   return { java: best, fallback, required };
 }
 
-async function launch(gameDir, versionId, { settings, account, onLog, onExit, onStage, javaPath }) {
-  const built = buildLaunch(gameDir, versionId, { settings, account });
+async function launch(gameDir, versionId, { settings, account, onLog, onExit, onStage, javaPath, quickPlay }) {
+  const built = buildLaunch(gameDir, versionId, { settings, account, quickPlay });
   const stage = (id, text, detail) => onStage && onStage({ stage: id, text, detail: detail || '' });
   const required = built.javaRequired;
   const preferred = javaPath || (settings && settings.javaPath) || '';
@@ -488,6 +496,7 @@ async function launch(gameDir, versionId, { settings, account, onLog, onExit, on
     memory: built.memory,
     isolated: built.isolated,
     javaRequired: required,
+    quickPlay: quickPlay || '',
   };
 }
 

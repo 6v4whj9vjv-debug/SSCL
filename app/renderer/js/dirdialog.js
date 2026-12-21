@@ -113,3 +113,85 @@ export async function openGameDirDialog({ onChanged } = {}) {
   });
   return modal;
 }
+
+// 首次启动：把本机能找到的游戏目录全列出来（每个带实例数），玩家选一次就记住。
+// 之后启动器不再自己换目录，也就不会出现"装好的包看不见 / 目录被悄悄换掉"。
+export async function openFirstRunDirDialog({ onDone } = {}) {
+  const data = await call('game:scan-dirs');
+  const dirs = data.dirs || [];
+  const preferred =
+    dirs.find((item) => item.current) || dirs.find((item) => item.hasLast) || dirs[0] || null;
+  let selected = preferred ? preferred.path : '';
+
+  return openModal({
+    title: '先选一个游戏目录',
+    wide: true,
+    body: `<div id="fsBody" style="min-height:120px"></div>`,
+    footer: `<button class="btn ghost" data-later>稍后再说</button>
+      <button class="btn" id="fsPick">${icon('folderOpen')}选择其它目录</button>
+      <button class="btn primary" id="fsOk" ${selected ? '' : 'disabled'}>用这个目录</button>`,
+    onMount(el, close) {
+      const body = el.querySelector('#fsBody');
+      const okBtn = el.querySelector('#fsOk');
+
+      const render = () => {
+        body.innerHTML = `
+          <p class="text-xs muted" style="margin:0 0 10px;line-height:1.8">
+            启动器扫了一遍本机，找到下面这些游戏目录。选一个以后就固定用它，不会再自动切换；
+            以后想换，点首页的目录行就行。
+          </p>
+          <div class="fs-list">
+            ${
+              dirs.length
+                ? dirs
+                    .map(
+                      (item) => `<label class="fs-row ${item.path === selected ? 'active' : ''}">
+                        <input type="radio" name="fsDir" value="${esc(item.path)}" ${item.path === selected ? 'checked' : ''}>
+                        <span class="fs-main">
+                          <span class="fs-path mono">${esc(item.path)}</span>
+                          <span class="fs-meta">${item.count} 个实例${item.hasLast ? ' · 包含你上次玩的版本' : ''}${item.current ? ' · 当前正在用' : ''}${item.origin ? ` · ${esc(item.origin)}` : ''}</span>
+                        </span>
+                      </label>`,
+                    )
+                    .join('')
+                : '<div class="gd-empty">没有扫描到带 versions 的游戏目录，用下面的「选择其它目录」手动指定。</div>'
+            }
+          </div>`;
+        body.querySelectorAll('input[name="fsDir"]').forEach((input) => {
+          input.addEventListener('change', () => {
+            selected = input.value;
+            body.querySelectorAll('.fs-row').forEach((row) => row.classList.toggle('active', row.querySelector('input').checked));
+            okBtn.disabled = !selected;
+          });
+        });
+      };
+
+      const choose = async (dir) => {
+        try {
+          const res = await call('game:choose-dir', { dir });
+          toast(`已锁定游戏目录：${res.after.path}（${res.after.count} 个实例）`, 'ok', 4600);
+          close();
+          if (onDone) onDone(res);
+        } catch (err) {
+          toast(`这个目录用不了：${err.message}`, 'err', 5200);
+        }
+      };
+
+      okBtn.addEventListener('click', () => {
+        if (selected) choose(selected);
+      });
+      el.querySelector('#fsPick').addEventListener('click', async () => {
+        const picked = await call('settings:choose-dir');
+        if (picked.canceled || !picked.path) return;
+        await choose(picked.path);
+      });
+      el.querySelector('[data-later]').addEventListener('click', () => {
+        close();
+        if (onDone) onDone(null);
+      });
+
+      render();
+    },
+  });
+}
+

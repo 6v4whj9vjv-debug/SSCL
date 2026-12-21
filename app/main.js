@@ -6,7 +6,7 @@ const os = require('os');
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const AdmZip = require('adm-zip');
 
-const { getStore, detectGameDir, resolveGameRoot, candidatesForGameDir } = require('./core/store');
+const { getStore, detectGameDir, resolveGameRoot, candidatesForGameDir, scanGameDirs } = require('./core/store');
 const paths = require('./core/paths');
 const versionsApi = require('./core/versions');
 const launcher = require('./core/launcher');
@@ -105,16 +105,34 @@ function createSplash() {
   splashWindow.once('ready-to-show', () => splashWindow.show());
 }
 
+// 窗口尺寸：按"内容区"要 1280×800（useContentSize），屏幕放不下时才退到工作区大小。
+// 以前写 area.width - 20，在 125% 缩放的机器上会变成 1038×646，玩家会以为窗口被缩小了。
+function computeWindowSize(area) {
+  const want = { width: 1280, height: 800 };
+  const min = { width: 900, height: 560 };
+  const width = Math.max(Math.min(want.width, area.width), Math.min(min.width, area.width));
+  const height = Math.max(Math.min(want.height, area.height), Math.min(min.height, area.height));
+  return {
+    width: Math.round(width),
+    height: Math.round(height),
+    clamped: width < want.width || height < want.height,
+  };
+}
+
 function createMainWindow() {
   const { screen } = require('electron');
-  const area = screen.getPrimaryDisplay().workAreaSize;
-  const width = Math.min(1280, Math.max(900, area.width - 20));
-  const height = Math.min(800, Math.max(560, area.height - 20));
+  const display = screen.getPrimaryDisplay();
+  const area = display.workAreaSize;
+  const size = computeWindowSize(area);
+  console.log(
+    `[window] 屏幕工作区 ${area.width}×${area.height} DIP（缩放 ${Math.round((display.scaleFactor || 1) * 100)}%），窗口内容区 ${size.width}×${size.height}${size.clamped ? '（屏幕放不下 1280×800，已按工作区显示）' : ''}`,
+  );
   mainWindow = new BrowserWindow({
-    width,
-    height,
-    minWidth: 900,
-    minHeight: 560,
+    width: size.width,
+    height: size.height,
+    useContentSize: true,
+    minWidth: Math.min(900, size.width),
+    minHeight: Math.min(560, size.height),
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
@@ -132,6 +150,9 @@ function createMainWindow() {
       spellcheck: false,
     },
   });
+
+  // 标题固定是 SSCL：不让页面标题（历史模板里的未保存标记之类）改掉任务栏标题
+  mainWindow.on('page-title-updated', (event) => event.preventDefault());
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   mainWindow.once('ready-to-show', () => {
@@ -259,6 +280,15 @@ function versionCountOf(dir) {
   }
 }
 
+// 版本列表里实际会显示的实例数：目录扫描和首页/版本页用同一个数字，避免"12 个实例"和"9 个版本"打架
+function versionListCount(dir) {
+  try {
+    return versionsApi.scanVersions(dir).length;
+  } catch (_) {
+    return versionCountOf(dir);
+  }
+}
+
 function ok(data) {
   return { ok: true, data };
 }
@@ -359,34 +389,37 @@ const missingCache = new Map();
 // 玩家自己点了"停止游戏"：退出时不该弹崩溃提示
 const intentionalStops = new Set();
 
-// 游戏崩溃时会在实例目录（或 .minecraft）下写 crash-reports，退出时顺手找出来
-function latestCrashReport(rootDir, since) {
-  const dir = path.join(rootDir, 'crash-reports');
-  try {
-    const files = fs
-      .readdirSync(dir)
-      .filter((name) => name.toLowerCase().endsWith('.txt'))
-      .map((name) => {
+// 游戏崩溃时会在实例目录（或 .minecraft）下写 crash-reports，退出时顺手找出来。
+// 隔离实例写在 versions/<id>/crash-reports，共用实例写在根目录，两处都要找。
+function latestCrashReport(roots, since) {
+  const dirs = [].concat(roots || []).filter(Boolean);
+  let files = [];
+  for (const rootDir of dirs) {
+    const dir = path.join(rootDir, 'crash-reports');
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.toLowerCase().endsWith('.txt')) continue;
         const full = path.join(dir, name);
         const stats = fs.statSync(full);
-        return { path: full, name, time: stats.mtimeMs };
-      })
-      .filter((item) => !since || item.time >= since - 5000)
-      .sort((a, b) => b.time - a.time);
-    if (!files.length) return null;
-    const latest = files[0];
-    let headline = '';
-    try {
-      const text = fs.readFileSync(latest.path, 'utf8').split(/\r?\n/).slice(0, 12);
-      headline = text.find((line) => line.startsWith('Description:')) || text.find((line) => line.trim()) || '';
-      headline = headline.replace(/^Description:\s*/, '').slice(0, 160);
+        if (since && stats.mtimeMs < since - 5000) continue;
+        files.push({ path: full, name, time: stats.mtimeMs });
+      }
     } catch (_) {
-      /* ignore */
+      /* 这个目录没有崩溃报告 */
     }
-    return { ...latest, headline };
-  } catch (_) {
-    return null;
   }
+  files = files.sort((a, b) => b.time - a.time);
+  if (!files.length) return null;
+  const latest = files[0];
+  let headline = '';
+  try {
+    const text = fs.readFileSync(latest.path, 'utf8').split(/\r?\n/).slice(0, 12);
+    headline = text.find((line) => line.startsWith('Description:')) || text.find((line) => line.trim()) || '';
+    headline = headline.replace(/^Description:\s*/, '').slice(0, 160);
+  } catch (_) {
+    /* ignore */
+  }
+  return { ...latest, headline };
 }
 
 // 离线安装包在 .minecraft 里放一个说明文件，告诉启动器自带的是哪个实例/哪个 MC 版本
@@ -432,6 +465,7 @@ function startLogPump(rootDir, versionId, options = {}) {
   const launchTime = options.since || Date.now();
   const minDelay = options.minDelay == null ? 6000 : options.minDelay;
   const writeLog = options.writeLog || (() => {});
+  const quickPlay = options.quickPlay || '';
   const deadline = launchTime + 30 * 60 * 1000; // 一直跟到退出，最长 30 分钟
   let base = -1;
   let carry = '';
@@ -496,7 +530,8 @@ function startLogPump(rootDir, versionId, options = {}) {
       if (/Created: /.test(line)) createdCount += 1;
 
       // 进存档阶段：内置服务器启动 → 生成地形 N% → 加载完成
-      const spawn = line.match(/Preparing spawn area:\s*(\d+)%/i);
+      // 游戏日志可能被汉化（"准备生成区域中：0%"）也可能保留英文，两种都要认
+      const spawn = line.match(/Preparing spawn area:\s*(\d+)%/i) || line.match(/准备生成区域中[:：]\s*(\d+)%/);
       if (spawn) {
         worldLoading = true;
         const progress = Number(spawn[1]);
@@ -511,10 +546,11 @@ function startLogPump(rootDir, versionId, options = {}) {
           });
         }
       }
-      if (/Starting integrated minecraft server/i.test(line)) {
+      if (/Starting integrated minecraft server|正在启动内置服务器/i.test(line)) {
         sendEvent({ type: 'launch-world', versionId, phase: 'loading', text: '正在启动内置服务器' });
       }
-      if (/Loaded \d+ advancements|Saving chunks|Started serving/i.test(line)) {
+      // 只有真的在进存档之后才算"进档完成"：主菜单加载配方时也有 "Loaded 1399 advancements"
+      if (worldLoading && /Loaded \d+ advancements|Saving chunks|Started serving|joined the game|加入了游戏|已加载 \d+ 个进度/i.test(line)) {
         if (!worldDone) {
           worldDone = true;
           sendEvent({ type: 'launch-world', versionId, phase: 'ready', text: '已进入存档' });
@@ -530,8 +566,8 @@ function startLogPump(rootDir, versionId, options = {}) {
         if (!readyAt) readyAt = Date.now();
         if (Date.now() - readyAt >= 1500) {
           readySent = true;
-          sendEvent({ type: 'launch-ready', versionId });
-          notifyStage('已进入主界面，选存档后会自动显示进档进度');
+          sendEvent({ type: 'launch-ready', versionId, quickPlay });
+          notifyStage(quickPlay ? `已进入游戏，正在进入存档「${quickPlay}」` : '已进入主界面，选存档后会自动显示进档进度');
         }
       }
     }
@@ -715,6 +751,39 @@ const handlers = {
   'settings:detect-game-dir': wrap(() => ({ detected: detectGameDir(), current: gameDir() })),
 
   /* --------------------------- 游戏目录：显式可见地切换 --------------------------- */
+  // 首次启动：扫描本机能找到的所有游戏目录，让玩家自己选一次（之后不再自动切换）
+  'game:scan-dirs': wrap(() => {
+    const current = gameDir();
+    const lastVersionId = getStore().get('lastVersionId') || '';
+    return {
+      current,
+      picked: Boolean(getStore().get('gameDirPickedAt')),
+      dirs: scanGameDirs().map((item) => ({
+        ...item,
+        count: versionListCount(item.path),
+        current: path.resolve(item.path) === path.resolve(current),
+        hasLast: Boolean(lastVersionId) && fs.existsSync(path.join(item.path, 'versions', lastVersionId)),
+      })),
+    };
+  }),
+  // 玩家选定目录：记住选择，之后启动器不再自己换目录
+  'game:choose-dir': wrap(({ dir }) => {
+    if (!dir) throw new Error('没有指定目录');
+    const dest = resolveGameRoot(dir);
+    if (!fs.existsSync(dest)) throw new Error(`这个目录不存在：${dest}`);
+    const before = { path: gameDir(), count: versionListCount(gameDir()) };
+    const patch = {
+      gameDir: dest,
+      gameDirPicked: true,
+      gameDirPickedAt: Date.now(),
+      gameDirAutoNote: '',
+    };
+    // 选的就是当前目录时不要污染「恢复上一次」
+    if (path.resolve(dest) !== path.resolve(before.path)) patch.gameDirPrev = before.path;
+    getStore().patch(patch);
+    missingCache.clear();
+    return { changed: path.resolve(dest) !== path.resolve(before.path), before, after: { path: dest, count: versionListCount(dest) } };
+  }),
   // 当前目录、上一次目录、其它探测到的目录（各自有几个版本），界面拿去直接展示
   'game:dirs': wrap(() => {
     const current = gameDir();
@@ -723,7 +792,7 @@ const handlers = {
     const info = (dir) => {
       if (!dir) return null;
       const root = resolveGameRoot(dir);
-      const entry = { path: root, count: versionCountOf(root), exists: fs.existsSync(root) };
+      const entry = { path: root, count: versionListCount(root), exists: fs.existsSync(root) };
       try {
         entry.hasLast = Boolean(lastVersionId) && fs.existsSync(path.join(root, 'versions', lastVersionId));
       } catch (_) {
@@ -751,7 +820,7 @@ const handlers = {
       others.push(info(root));
     }
     others.sort((a, b) => b.count - a.count);
-    const previous = prev && fs.existsSync(prev) ? { path: prev, count: versionCountOf(prev) } : null;
+    const previous = prev && fs.existsSync(prev) ? { path: prev, count: versionListCount(prev) } : null;
     // 首页建议：优先"上次玩的实例在那边"，其次"那边有刚装的更新实例"
     const currentInfo = info(current);
     const pool = [...others];
@@ -767,6 +836,7 @@ const handlers = {
       previous,
       others,
       suggest: suggest ? { path: suggest.path, count: suggest.count, hasLast: suggest.hasLast, isPrev: Boolean(suggest.isPrev) } : null,
+      picked: getStore().get('gameDirPicked') === true,
       autoNote: getStore().get('gameDirAutoNote') || '',
     };
   }),
@@ -774,16 +844,16 @@ const handlers = {
   'game:dir-info': wrap(({ dir }) => {
     if (!dir) throw new Error('没有指定目录');
     const root = resolveGameRoot(dir);
-    return { path: root, count: versionCountOf(root), exists: fs.existsSync(root) };
+    return { path: root, count: versionListCount(root), exists: fs.existsSync(root) };
   }),
   'game:switch-dir': wrap(({ dir }) => {
     if (!dir) throw new Error('没有指定目录');
-    const before = { path: gameDir(), count: versionCountOf(gameDir()) };
+    const before = { path: gameDir(), count: versionListCount(gameDir()) };
     const dest = resolveGameRoot(dir);
-    const after = { path: dest, count: versionCountOf(dest) };
+    const after = { path: dest, count: versionListCount(dest) };
     if (path.resolve(dest) === path.resolve(before.path)) return { changed: false, before, after };
     if (!fs.existsSync(dest)) throw new Error(`这个目录不存在：${dest}`);
-    getStore().patch({ gameDir: dest, gameDirPrev: before.path });
+    getStore().patch({ gameDir: dest, gameDirPrev: before.path, gameDirPicked: true, gameDirPickedAt: Date.now() });
     missingCache.clear();
     return { changed: true, before, after };
   }),
@@ -792,11 +862,11 @@ const handlers = {
     const prev = getStore().get('gameDirPrev') || '';
     if (!prev) throw new Error('没有可以恢复的上一次目录');
     if (!fs.existsSync(prev)) throw new Error(`上一次的目录已经不在了：${prev}`);
-    const before = { path: gameDir(), count: versionCountOf(gameDir()) };
+    const before = { path: gameDir(), count: versionListCount(gameDir()) };
     const dest = resolveGameRoot(prev);
     getStore().patch({ gameDir: dest, gameDirPrev: before.path });
     missingCache.clear();
-    return { changed: true, before, after: { path: dest, count: versionCountOf(dest) } };
+    return { changed: true, before, after: { path: dest, count: versionListCount(dest) } };
   }),
 
   /* --------------------- 离线安装包首次启动向导 --------------------- */
@@ -1155,7 +1225,7 @@ const handlers = {
       // 刚起进程就报"已进入游戏"没有意义，至少等几秒
       if (Date.now() - startedAt < 6000) return;
       readyState.fired = true;
-      sendEvent({ type: 'launch-ready', versionId: id });
+      sendEvent({ type: 'launch-ready', versionId: id, quickPlay });
     };
     const trackReady = (line) => {
       if (readyState.fired || !line) return;
@@ -1179,14 +1249,44 @@ const handlers = {
         if (retry.changed) writeLog(`[options] 补写成功：${path.join(launchRoot, 'options.txt')}`);
       }, 8000);
     }
+    // 分辨率要按显示缩放换算：MC 的 --width/--height 是屏幕坐标（DIP），
+    // 125% 缩放下直接传 1280×800 只会得到 1024×640 的内容区，玩家会以为"窗口被缩小了"。
+    const { screen } = require('electron');
+    const windowScale = (screen.getPrimaryDisplay().scaleFactor || 1) > 1 ? screen.getPrimaryDisplay().scaleFactor : 1;
+    writeLog(`[window] 显示缩放 ${Math.round(windowScale * 100)}%，游戏窗口按 ${settings.window ? settings.window.width : 1280}×${settings.window ? settings.window.height : 800} 传给游戏`);
+
+    // 一次点击进世界：1.20+ 支持 quickPlay，直接进最近改动的那个存档（没存档或版本太老就不加参数）
+    let quickPlay = '';
+    if (settings.quickPlay !== false) {
+      try {
+        const mcVersion = versionsApi.resolveVersion(gameDir(), id).info.mcVersion || '';
+        const match = String(mcVersion).match(/^(\d+)\.(\d+)/);
+        const supported = match && (Number(match[1]) > 1 || Number(match[2]) >= 20);
+        if (supported) {
+          const savesDir = path.join(launchRoot, 'saves');
+          const saves = fs
+            .readdirSync(savesDir, { withFileTypes: true })
+            .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(savesDir, entry.name, 'level.dat')))
+            .map((entry) => ({ name: entry.name, time: fs.statSync(path.join(savesDir, entry.name, 'level.dat')).mtimeMs }))
+            .sort((a, b) => b.time - a.time);
+          if (saves.length) quickPlay = saves[0].name;
+        }
+      } catch (_) {
+        quickPlay = '';
+      }
+    }
+    const recentLines = [];
     const result = await launcher.launch(gameDir(), id, {
-      settings,
+      settings: { ...settings, windowScale },
+      quickPlay,
       account: launchAccount,
       onStage: (payload) => sendEvent({ type: 'launch-stage', versionId: id, ...payload }),
       onLog: ({ stream, line }) => {
         // 游戏自己的日志行会由 startLogPump 以 [game] 写进会话日志，这里跳过，避免重复两份
         const isGameLogLine = /\[[A-Za-z0-9 _-]+\/(INFO|WARN|ERROR|DEBUG|FATAL)\]/.test(String(line || ''));
         if (!isGameLogLine) writeLog(`[${stream}] ${line}`);
+        recentLines.push(String(line || ''));
+        while (recentLines.length > 60) recentLines.shift();
         trackReady(String(line || ''));
         sendEvent({ type: 'launch-log', versionId: id, stream, line });
       },
@@ -1194,18 +1294,28 @@ const handlers = {
         if (stopReadyWatch) stopReadyWatch();
         const stoppedByUser = intentionalStops.delete(id);
         writeLog(`=== 游戏进程退出，退出码 ${code}${stoppedByUser ? '（玩家手动停止）' : ''} ===`);
-        const crash = code === 0 || stoppedByUser ? null : latestCrashReport(content.versionRoot(gameDir(), id), startedAt);
+        const crash =
+          code === 0 || stoppedByUser
+            ? null
+            : latestCrashReport([content.versionRoot(gameDir(), id), gameDir()], startedAt);
         if (crash) {
           writeLog(`=== 崩溃报告: ${crash.path} ===`);
           writeLog(`=== ${crash.headline || '（未解析到 Description）'} ===`);
         }
+        // 没有崩溃报告时，把最后几行游戏输出留在通知和弹窗里，别只回一个 -1
+        const tail = recentLines.slice(-12).join('\n');
+        const reason = crash
+          ? crash.headline || '已生成崩溃报告'
+          : code === -1
+            ? '进程被强制结束或异常终止（没有生成崩溃报告）'
+            : `游戏进程返回了 ${code}`;
         const body = stoppedByUser
           ? `${id} 已被手动停止`
           : crash
-            ? `${id} 异常退出（码 ${code}）：${crash.headline || '已生成崩溃报告'}\n崩溃报告：${crash.path}`
-            : `${id} 已退出，退出码 ${code}`;
+            ? `${id} 异常退出（码 ${code}）：${reason}\n崩溃报告：${crash.path}`
+            : `${id} 异常退出（码 ${code}）：${reason}\n日志：${logFile}`;
         getStore().pushNotification({
-          title: crash ? '游戏崩溃' : stoppedByUser ? '游戏已停止' : '游戏已退出',
+          title: crash ? '游戏崩溃' : stoppedByUser ? '游戏已停止' : '游戏异常退出',
           body,
           kind: code === 0 || stoppedByUser ? 'success' : 'warn',
         });
@@ -1217,6 +1327,8 @@ const handlers = {
           stopped: stoppedByUser,
           crashReport: crash ? crash.path : '',
           crashHeadline: crash ? crash.headline : '',
+          reason,
+          tail,
           logFile,
         });
       },
@@ -1226,7 +1338,7 @@ const handlers = {
     writeLog(`=== 模组 ${result.modCount} 个（${result.modsDir}），内存 ${result.memory.min}–${result.memory.max} MB ===`);
     // 盯住游戏自己的 latest.log，等它真正进到主界面再告诉界面"已就绪"，
     // 这样黑屏期间玩家能看到"正在加载 / 已进入游戏"而不是干等
-    stopReadyWatch = startLogPump(result.gameRoot, id, { since: startedAt, writeLog });
+    stopReadyWatch = startLogPump(result.gameRoot, id, { since: startedAt, writeLog, quickPlay });
     getStore().patch({ lastVersionId: id });
     getStore().pushNotification({
       title: '游戏已启动',

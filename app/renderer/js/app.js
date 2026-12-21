@@ -205,6 +205,12 @@ async function navigate(id, params = {}, options = {}) {
     state.page = {};
   }
   viewport.scrollTop = 0;
+  // 焦点策略：换页后不要把焦点留在输入框/下拉里，否则输入法会被抢成中文，
+  // 玩家在别处打字时光标会被吸回启动器。
+  const active = document.activeElement;
+  if (active && active !== document.body && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName)) {
+    active.blur();
+  }
 }
 
 function goBack() {
@@ -346,6 +352,19 @@ function initEvents() {
       updateRunningCard({ text: event.text, progress: typeof event.progress === 'number' ? event.progress : undefined });
       return;
     }
+    if (event.type === 'launch-log') {
+      // 把游戏输出的关键行变成运行卡片上会变的进度文案，黑屏期间也有东西可看
+      const line = String(event.line || '');
+      const step = (() => {
+        if (/Loading \d+ mods/i.test(line)) return line.match(/Loading \d+ mods/i)[0].replace('Loading', '正在加载');
+        if (/Backend library: LWJGL/i.test(line)) return '正在初始化图形库（LWJGL）';
+        if (/Sound engine started/i.test(line)) return '声音引擎已就绪，正在加载材质';
+        if (/Created: .*atlas/i.test(line)) return '正在加载材质与界面';
+        if (/Preparing spawn area: (\d+)%/i.test(line)) return `正在进入存档 · 生成地形 ${line.match(/Preparing spawn area: (\d+)%/i)[1]}%`;
+        return '';
+      })();
+      if (step) updateRunningCard({ text: step });
+    }
     if (event.type === 'launch-world') {
       updateRunningCard({
         text: event.phase === 'ready' ? '已进入存档，可以开始玩了' : event.text || '正在进入存档',
@@ -354,26 +373,32 @@ function initEvents() {
       return;
     }
     if (event.type === 'launch-ready') {
-      updateRunningCard({ text: '已进入主界面，选一个存档就能开始（进档进度会显示在这里）' });
+      updateRunningCard({
+        text: event.quickPlay
+          ? `已进入游戏，正在进入存档「${event.quickPlay}」`
+          : '已进入主界面，选一个存档就能开始（进档进度会显示在这里）',
+      });
       return;
     }
     if (event.type === 'launch-exit') {
       if (event.stopped) {
         toast(`已停止 ${event.versionId}`, 'info', 2600);
       } else if (event.code !== 0) {
-        // 崩溃/异常退出：不再只丢一个退出码，直接告诉玩家原因和崩溃报告在哪
+        // 崩溃/异常退出：不只要退出码，给出原因、最后几行输出和日志位置
+        const tail = String(event.tail || '').trim();
         openModal({
           title: '游戏异常退出',
           body: `<div class="col" style="gap:8px">
             <div class="kv"><span>版本</span><span>${esc(event.versionId)}</span></div>
-            <div class="kv"><span>结束状态</span><span>${event.code === -1 ? '被强制结束或进程被系统关闭' : `异常退出（${esc(String(event.code))}）`}</span></div>
+            <div class="kv"><span>结束状态</span><span>${esc(event.reason || (event.code === -1 ? '进程被强制结束或异常终止' : `异常退出（${event.code}）`))}</span></div>
             ${
               event.crashHeadline
                 ? `<div class="kv"><span>崩溃原因</span><span>${esc(event.crashHeadline)}</span></div>`
-                : '<p class="text-xs muted" style="margin:0;line-height:1.8">这次没有生成崩溃报告，常见原因是内存给得太大、Java 版本不匹配，或者模组之间冲突。可以点下面的「打开日志目录」看最后几行。</p>'
+                : '<p class="text-xs muted" style="margin:0;line-height:1.8">这次没有生成崩溃报告。常见原因是内存太大、Java 版本不匹配或模组冲突；下面是游戏退出前的最后几行输出。</p>'
             }
             ${event.crashReport ? `<div class="kv"><span>崩溃报告</span><span class="mono selectable">${esc(event.crashReport)}</span></div>` : ''}
             ${event.logFile ? `<div class="kv"><span>启动日志</span><span class="mono selectable">${esc(event.logFile)}</span></div>` : ''}
+            ${tail ? `<div class="log-viewer mono" style="max-height:180px;overflow:auto;margin-top:4px;font-size:11px;line-height:1.7">${esc(tail)}</div>` : ''}
           </div>`,
           footer: `${event.crashReport ? '<button class="btn primary" data-crash>打开崩溃报告</button>' : ''}
                    <button class="btn" data-log>打开日志目录</button>
@@ -427,6 +452,15 @@ async function boot() {
   }
   await navigate('home', {}, { push: false });
   await updateBell();
+  // 首次启动（还没选过目录）：把扫描到的游戏目录列出来让玩家选一次，选中后固定使用
+  try {
+    if (state.appInfo && state.appInfo.store && !state.appInfo.store.gameDirPickedAt) {
+      const { openFirstRunDirDialog } = await import('./dirdialog.js');
+      openFirstRunDirDialog({ onDone: () => navigate('home', {}, { push: false }) });
+    }
+  } catch (_) {
+    /* 目录选择失败不影响启动器启动 */
+  }
   // 离线安装包第一次启动：先走"昵称 + 补资源"向导
   try {
     const st = await call('setup:status');

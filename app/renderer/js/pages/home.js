@@ -45,7 +45,6 @@ export async function mount(container, ctx) {
   // 目录对齐提示：默认目录和"最近装/玩的实例"不在一个地方时，首页直接把选择摆出来
   const currentDirInfo = (dirs && dirs.current) || { path: info.gameDir, count: versions.length, newest: 0 };
   const suggestDir = (dirs && dirs.suggest) || null;
-  const autoNote = info.store.gameDirAutoNote || '';
 
   const externalBar = (list) =>    list && list.length
       ? `<div class="external-bar">
@@ -68,19 +67,11 @@ export async function mount(container, ctx) {
             ? `已安装 ${versions.length} 个版本${brokenCount ? `（其中 ${brokenCount} 个缺 json，列表里标了「损坏」）` : ''}，当前版本 ${modCount} 个模组。`
             : '还没有安装游戏版本，先从一个版本开始。'
         }</div>
-        <button class="dir-line" id="homeDir" title="切换 / 恢复游戏目录">
+        <button class="dir-line" id="homeDir" title="切换游戏目录">
           ${icon('folderOpen')}<span class="dir-path">${esc(info.gameDir || '')}</span>
-          <span class="dir-op">切换 / 恢复</span>
+          <span class="dir-count">${currentDirInfo.count} 个实例</span>
+          <span class="dir-op">切换</span>
         </button>
-        ${
-          autoNote
-            ? `<div class="hint-bar compact" id="homeDirNote" data-note="${esc(autoNote)}">
-                <div class="hint-text"><b>${esc(autoNote)}</b></div>
-                <button class="btn sm ghost" data-restore>恢复上一次</button>
-                <button class="btn sm ghost" data-ack>知道了</button>
-              </div>`
-            : ''
-        }
         ${
           suggestDir
             ? `<div class="hint-bar compact" id="homeDirSuggest">
@@ -320,23 +311,6 @@ export async function mount(container, ctx) {
     });
   }
 
-  const dirNote = $('#homeDirNote', container);
-  if (dirNote) {
-    dirNote.querySelector('[data-ack]').addEventListener('click', async () => {
-      await call('settings:patch', { gameDirAutoNote: '' }).catch(() => {});
-      dirNote.remove();
-    });
-    dirNote.querySelector('[data-restore]').addEventListener('click', async () => {
-      try {
-        const res = await call('game:restore-dir');
-        await call('settings:patch', { gameDirAutoNote: '' }).catch(() => {});
-        toast(`已恢复到 ${res.after.path}（${res.after.count} 个版本）`, 'ok', 4200);
-        ctx.navigate('home', {}, { push: false });
-      } catch (err) {
-        toast(`恢复失败：${err.message}`, 'err', 4600);
-      }
-    });
-  }
   const dirSuggest = $('#homeDirSuggest', container);
   if (dirSuggest) {
     dirSuggest.querySelector('[data-switch]').addEventListener('click', async () => {
