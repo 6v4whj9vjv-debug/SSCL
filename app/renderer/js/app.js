@@ -1,5 +1,6 @@
 import { call, onEvent } from './api.js';
 import { $, icon, esc, openModal, toast, timeAgo } from './ui.js';
+import { updateRunningCard } from './launchfx.js';
 
 // 左侧窄栏只放 4 个常用入口，其余全部收进「更多」抽屉
 const RAIL = [
@@ -339,6 +340,21 @@ function initEvents() {
       // 好友点邀请链接：直接进直连星空页并预填房间码
       navigate('direct', { code: event.code });
       toast(`已从邀请链接带入房间码 ${event.code}`, 'ok', 3600);
+      return;
+    }
+    if (event.type === 'launch-stage' && event.stage === 'world') {
+      updateRunningCard({ text: event.text, progress: typeof event.progress === 'number' ? event.progress : undefined });
+      return;
+    }
+    if (event.type === 'launch-world') {
+      updateRunningCard({
+        text: event.phase === 'ready' ? '已进入存档，可以开始玩了' : event.text || '正在进入存档',
+        progress: event.phase === 'ready' ? 100 : undefined,
+      });
+      return;
+    }
+    if (event.type === 'launch-ready') {
+      updateRunningCard({ text: '已进入主界面，选一个存档就能开始（进档进度会显示在这里）' });
       return;
     }
     if (event.type === 'launch-exit') {

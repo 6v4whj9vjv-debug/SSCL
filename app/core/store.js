@@ -124,8 +124,8 @@ const defaults = () => ({
   bgIntensity: 1,
   splash: true,
   launchAnimation: true,
-  // 切到后台不暂停：默认关闭，不擅自改玩家的 options.txt
-  pauseOnLostFocus: false,
+  // 切到后台不暂停：默认开启（拍图/挂机不被暂停），首次改写会备份 options.txt
+  pauseOnLostFocus: true,
   acrylic: true,
   closeToTray: false,
   linkup: {

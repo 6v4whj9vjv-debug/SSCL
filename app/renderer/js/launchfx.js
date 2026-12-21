@@ -33,6 +33,24 @@ export function clearRunningCard() {
 }
 
 // 游戏起来之后启动器不再是"没变化"：右下角常驻运行卡片，能看时长、日志，也能直接停
+// 运行中卡片上的状态行：进存档进度也显示在这里，玩家不用盯着黑屏猜
+export function updateRunningCard({ text, progress } = {}) {
+  if (!runningCard || !runningCard.isConnected) return;
+  const sub = runningCard.querySelector('#rcSub');
+  if (sub && text) sub.innerHTML = esc(text);
+  if (progress != null) {
+    let bar = runningCard.querySelector('.rc-progress');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'rc-progress';
+      bar.innerHTML = '<i></i>';
+      if (sub && sub.parentNode) sub.parentNode.insertBefore(bar, sub.nextSibling);
+    }
+    const fill = bar.querySelector('i');
+    if (fill) fill.style.width = `${Math.max(0, Math.min(100, Number(progress) || 0))}%`;
+  }
+}
+
 export function showRunningCard({ versionId, startedAt, modCount, memory, pid, ready }) {
   clearRunningCard();
   currentVersionId = versionId;

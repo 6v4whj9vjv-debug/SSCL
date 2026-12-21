@@ -455,7 +455,7 @@ async function launch(gameDir, versionId, { settings, account, onLog, onExit, on
   if (onLog) onLog({ stream: 'launcher', line: `[SSCL] 工作目录: ${cwd}` });
   stage('spawn', '正在启动游戏进程', `${path.basename(java)} · 内存 ${built.memory.max} MB`);
   const child = spawn(java, built.args, { cwd, windowsHide: false, stdio: ['ignore', 'pipe', 'pipe'] });
-  running.set(versionId, { child, pid: child.pid, startedAt: Date.now(), logFile: '' });
+  running.set(versionId, { child, pid: child.pid, startedAt: Date.now(), gameDir: cwd, logFile: '' });
   const stdoutLines = createLineReader((line) => onLog && onLog({ stream: 'stdout', line }));
   const stderrLines = createLineReader((line) => onLog && onLog({ stream: 'stderr', line }));
   child.stdout.on('data', (chunk) => stdoutLines.push(chunk));
@@ -638,6 +638,12 @@ function stop(versionId) {
     }
   }
   running.delete(versionId);
+  // PID 树之外再按命令行扫一遍：javaw 子进程/被重新拉起的进程不一定挂在原 PID 下
+  try {
+    if (entry.gameDir) killSweepSync(entry.gameDir, versionId);
+  } catch (_) {
+    /* ignore */
+  }
   return true;
 }
 
@@ -646,7 +652,7 @@ function runningIds() {
 }
 
 // 启动器退出时把所有游戏进程树一起收掉：不然关掉窗口后 java 会留在后台占内存
-function stopAll() {
+function stopAll(gameDir) {
   const ids = Array.from(running.keys());
   const results = ids.map((id) => {
     try {
@@ -655,7 +661,96 @@ function stopAll() {
       return { id, stopped: false };
     }
   });
+  // 再兜一次底：所有落在游戏目录下的 java 进程一起清掉（含子进程/残留）
+  if (gameDir) {
+    try {
+      killSweepSync(gameDir);
+    } catch (_) {
+      /* ignore */
+    }
+  }
   return results;
+}
+
+/* ---------------------- 按命令行/游戏目录兜底结束进程 ---------------------- */
+// 只 kill PID 覆盖不到这些情况：javaw 子进程、父进程已退出的残留、启动器被强杀后留下的进程。
+// 这里直接按 "--gameDir 落在当前游戏目录下" 扫，必要时再按 --version 精确到某个实例。
+
+function buildSweepScript(rootDir, versionId) {
+  const root = path.resolve(rootDir).toLowerCase().replace(/'/g, "''");
+  const ver = String(versionId || '').replace(/'/g, "''");
+  return (
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" +
+    "$ErrorActionPreference='SilentlyContinue';" +
+    `$root='${root}';$ver='${ver}';$killed=0;` +
+    "$list = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'java.exe' -or $_.Name -eq 'javaw.exe' };" +
+    'foreach ($p in $list) {' +
+    '  $cmd = [string]$p.CommandLine;' +
+    "  if ($cmd -notmatch 'net.minecraft.client.main.Main|BootstrapLauncher|launchwrapper') { continue }" +
+    "  $m = [regex]::Match($cmd, '--gameDir\\s+(?:\"([^\"]+)\"|(\\S+))');" +
+    '  if (-not $m.Success) { continue }' +
+    '  $dir = $m.Groups[1].Value; if (-not $dir) { $dir = $m.Groups[2].Value }' +
+    "  $dir = $dir.TrimEnd('\\\\').ToLower();" +
+    `  if (-not ($dir -eq $root -or $dir.StartsWith($root + '\\'))) { continue }` +
+    "  if ($ver -ne '') { $vm = [regex]::Match($cmd, '--version\\s+(?:\"([^\"]+)\"|(\\S+))'); $v = $vm.Groups[1].Value; if (-not $v) { $v = $vm.Groups[2].Value }; if ($v -ne $ver) { continue } }" +
+    '  Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; $killed++' +
+    '}' +
+    '$killed'
+  );
+}
+
+function killSweepSync(rootDir, versionId) {
+  if (process.platform !== 'win32' || !rootDir) return 0;
+  try {
+    const encoded = Buffer.from(buildSweepScript(rootDir, versionId), 'utf16le').toString('base64');
+    const out = require('child_process').execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { windowsHide: true, timeout: 20000, encoding: 'utf8' },
+    );
+    externalCache = { at: 0, key: '', list: [] };
+    const dead = Number(String(out || '').trim().split(/\s+/).pop());
+    return Number.isFinite(dead) ? dead : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+// 只清理"父进程已经没了"的残留：覆盖启动器被强杀/崩溃后留下的 java
+function killOrphansSync(rootDir) {
+  if (process.platform !== 'win32' || !rootDir) return 0;
+  const root = path.resolve(rootDir).toLowerCase().replace(/'/g, "''");
+  const script =
+    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;" +
+    "$ErrorActionPreference='SilentlyContinue';" +
+    `$root='${root}';$killed=0;` +
+    "$list = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'java.exe' -or $_.Name -eq 'javaw.exe' };" +
+    'foreach ($p in $list) {' +
+    '  $cmd = [string]$p.CommandLine;' +
+    "  if ($cmd -notmatch 'net.minecraft.client.main.Main|BootstrapLauncher|launchwrapper') { continue }" +
+    "  $m = [regex]::Match($cmd, '--gameDir\\s+(?:\"([^\"]+)\"|(\\S+))');" +
+    '  if (-not $m.Success) { continue }' +
+    '  $dir = $m.Groups[1].Value; if (-not $dir) { $dir = $m.Groups[2].Value }' +
+    "  $dir = $dir.TrimEnd('\\\\').ToLower();" +
+    `  if (-not ($dir -eq $root -or $dir.StartsWith($root + '\\'))) { continue }` +
+    '  $parent = Get-Process -Id $p.ParentProcessId -ErrorAction SilentlyContinue;' +
+    '  if ($parent) { continue }' +
+    '  Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue; $killed++' +
+    '}' +
+    '$killed';
+  try {
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const out = require('child_process').execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+      { windowsHide: true, timeout: 20000, encoding: 'utf8' },
+    );
+    externalCache = { at: 0, key: '', list: [] };
+    const dead = Number(String(out || '').trim().split(/\s+/).pop());
+    return Number.isFinite(dead) ? dead : 0;
+  } catch (_) {
+    return 0;
+  }
 }
 
 module.exports = {
@@ -663,6 +758,8 @@ module.exports = {
   buildLaunch,
   stop,
   stopAll,
+  killSweepSync,
+  killOrphansSync,
   status,
   runningIds,
   listGameProcesses,

@@ -58,10 +58,10 @@ export async function mount(container, ctx) {
             </div>
             <div class="cfg-row">
               <div>
-                <div class="cfg-label">切到后台时游戏不暂停</div>
-                <div class="cfg-desc">会改写这个版本的 <span class="mono">options.txt</span> 里的 <span class="mono">pauseOnLostFocus</span>（首次修改前自动备份为 <span class="mono">options.txt.sscl-backup</span>）。关掉则完全不动你的设置，游戏仍按原版行为在失焦时暂停。</div>
+                <div class="cfg-label">切到后台时游戏不暂停（默认开启）</div>
+                <div class="cfg-desc">会改写该版本真正生效的那个 <span class="mono">options.txt</span> 里的 <span class="mono">pauseOnLostFocus</span>（隔离实例在 <span class="mono">versions/&lt;版本&gt;</span>，共用版本在游戏根目录；首次修改前备份为 <span class="mono">options.txt.sscl-backup</span>）。关掉后完全不动你的设置，拍图/挂机时游戏会按原版行为暂停。</div>
               </div>
-              <button class="switch ${settings.pauseOnLostFocus === true ? 'on' : ''}" id="stPause"></button>
+              <button class="switch ${settings.pauseOnLostFocus === false ? '' : 'on'}" id="stPause"></button>
             </div>
           </div>
         </div>
@@ -147,10 +147,10 @@ export async function mount(container, ctx) {
         const yes = await confirmDialog({
           title: '改写 options.txt',
           message:
-            '开启后，每次启动会把该版本的 options.txt 里 pauseOnLostFocus 改成 false，这样切到后台（比如开截图工具）游戏不会自动暂停。\n\n' +
+            '开启后，启动游戏时会把该版本的 options.txt 里 pauseOnLostFocus 改成 false，这样切到后台（拍图、挂机）游戏不会自动暂停。\n\n' +
             '首次修改前会备份成 options.txt.sscl-backup，关掉这个开关也不会自动还原。\n\n' +
-            '如果你更希望保留原版行为（失焦暂停，防止挂机掉状态），点取消即可。',
-          confirmText: '开启并改写',
+            '默认就是开启的；如果你更希望保留原版行为（失焦就暂停），点取消并把这个开关关掉。',
+          confirmText: '保持开启',
         });
         if (!yes) return;
       }

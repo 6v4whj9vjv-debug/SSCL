@@ -190,6 +190,23 @@ app.whenReady().then(() => {
     console.warn('版本隔离标记迁移失败', err.message);
   }
   setTimeout(autoLoginOnStart, 1500);
+  // 上次被强杀/崩溃时留下的 java：父进程已经没了，先清掉再让玩家玩，避免"实例被占用"
+  setTimeout(() => {
+    try {
+      const killed = launcher.killOrphansSync(gameDir());
+      if (killed > 0) {
+        console.log(`[cleanup] 已清理 ${killed} 个上次残留的游戏进程`);
+        sendEvent({ type: 'orphans-cleaned', count: killed });
+        getStore().pushNotification({
+          title: '已清理残留游戏进程',
+          body: `发现 ${killed} 个上次没关掉的游戏进程（父进程已退出），已结束，存档目录不再被占用`,
+          kind: 'info',
+        });
+      }
+    } catch (err) {
+      console.warn('清理残留进程失败', err.message);
+    }
+  }, 1200);
   // 启动时就带着邀请链接（双击 sscl:// 链接冷启动）时，等界面加载完再派发
   if (pendingDeepLink) {
     const link = pendingDeepLink;
@@ -203,8 +220,8 @@ app.on('window-all-closed', () => {
   linkup.dispose();
   directnet.dispose();
   relay.dispose();
-  // 关窗口后别把 java 留在后台占内存：整棵进程树一起结束
-  launcher.stopAll();
+  // 关窗口后别把 java 留在后台占内存：整棵进程树一起结束，再按命令行兜一遍
+  launcher.stopAll(gameDir());
   if (process.platform !== 'darwin') app.quit();
 });
 
@@ -212,7 +229,7 @@ app.on('before-quit', () => {
   linkup.dispose();
   directnet.dispose();
   relay.dispose();
-  launcher.stopAll();
+  launcher.stopAll(gameDir());
   // 未勾选"记住账号"时退出即清空令牌
   if (getStore().get('auth.remember') === false) clearSession();
 });
@@ -406,24 +423,28 @@ function assetStatus(dir, mcVersion) {
   }
 }
 
-// 盯住游戏自己的 latest.log 判断"真的能玩了"。
-// 两个坑必须避开：
-//   1. latest.log 是上一次启动留下的，直接从头读会 2 秒就误报"已进入游戏"；
-//   2. 声音引擎/材质图集初始化完才是主菜单可交互，光看进程活着没用。
-// 所以：只读本次启动之后新写入的内容，并且等"会话开始 + 声音 + 图集"都出现。
-function watchGameReady(rootDir, versionId, options = {}) {
+// 盯游戏自己的 latest.log：
+//   1. 只读本次启动之后新写入的内容（否则会读到上次的日志，2 秒就误报"已进入游戏"）；
+//   2. 把每一行都并入会话日志（时间线只在一个文件里，不用再对着两个文件看）；
+//   3. 一路跟到进存档：主菜单可交互、以及之后"正在进入存档 N%"。
+function startLogPump(rootDir, versionId, options = {}) {
   const file = path.join(rootDir, 'logs', 'latest.log');
   const launchTime = options.since || Date.now();
   const minDelay = options.minDelay == null ? 6000 : options.minDelay;
-  const isDone = options.isDone || (() => false);
-  const deadline = launchTime + 180000;
-  let base = -1; // 已经读到第几个字节
+  const writeLog = options.writeLog || (() => {});
+  const deadline = launchTime + 30 * 60 * 1000; // 一直跟到退出，最长 30 分钟
+  let base = -1;
+  let carry = '';
   let sawSession = false;
   let soundReady = false;
   let atlasReady = false;
   let createdCount = 0;
   let readyAt = 0;
+  let readySent = false;
+  let worldLoading = false;
+  let worldDone = false;
   let lastStage = '';
+  let lastProgress = -1;
   let finished = false;
   const stop = () => {
     if (finished) return;
@@ -437,11 +458,7 @@ function watchGameReady(rootDir, versionId, options = {}) {
   };
   const timer = setInterval(() => {
     if (finished) return;
-    if (isDone()) {
-      stop();
-      return;
-    }
-    if (Date.now() > deadline || !launcher.runningIds().includes(versionId)) {
+    if (Date.now() > deadline) {
       stop();
       return;
     }
@@ -451,39 +468,76 @@ function watchGameReady(rootDir, versionId, options = {}) {
     } catch (_) {
       return; // 游戏还没开始写日志
     }
-    let buf = null;
+    if (base < 0) base = stat.mtimeMs < launchTime - 1000 ? stat.size : 0;
+    if (stat.size < base) {
+      base = 0; // 日志被重写（新一次会话）
+      carry = '';
+    }
+    if (stat.size === base) return;
+    let chunk = '';
     try {
-      buf = fs.readFileSync(file);
+      const fd = fs.openSync(file, 'r');
+      const buf = Buffer.alloc(stat.size - base);
+      fs.readSync(fd, buf, 0, buf.length, base);
+      fs.closeSync(fd);
+      chunk = buf.toString('utf8');
     } catch (_) {
       return;
     }
-    if (base < 0) {
-      // 第一次读：文件还是旧的（早于本次启动）就跳过历史内容，只等新写入
-      base = stat.mtimeMs < launchTime - 1000 ? buf.length : 0;
-    }
-    if (buf.length < base) base = 0; // 日志被游戏重写（新一次会话）
-    if (buf.length === base) return;
-    const tail = buf.subarray(base).toString('utf8');
-    base = buf.length;
-    if (/Setting user:|Backend library: LWJGL/i.test(tail)) sawSession = true;
-    if (/Sound engine started/i.test(tail)) soundReady = true;
-    // 材质图集行有几种写法：Created: 1024x512x4 minecraft:textures/atlas/blocks.png-atlas
-    if (/Created: \d+x\d+(?:x\d+)?\s+\S*atlas/i.test(tail)) atlasReady = true;
-    createdCount += (tail.match(/Created: /g) || []).length;
-    const elapsed = Date.now() - launchTime;
-    if (sawSession && !soundReady) notifyStage(`游戏已接管日志，正在初始化渲染（${Math.round(elapsed / 1000)} 秒）`);
-    else if (soundReady && !atlasReady) notifyStage('声音引擎已就绪，正在加载材质与界面');
-    // 主菜单可交互：声音引擎起来 + 图集建好（老版本没有 atlas 行时，用多条 Created 兜底）
-    const condReady = sawSession && soundReady && (atlasReady || createdCount >= 4) && elapsed >= minDelay;
-    if (condReady) {
-      // 条件刚满足时再稳 1.5 秒，避免图集刚建好、主菜单还没画出来就宣布"已进入游戏"
-      if (!readyAt) readyAt = Date.now();
-      if (Date.now() - readyAt >= 1500) {
-        stop();
-        sendEvent({ type: 'launch-ready', versionId });
+    base = stat.size;
+    const lines = (carry + chunk).split(/\r?\n/);
+    carry = lines.pop() || '';
+    for (const line of lines) {
+      if (!line) continue;
+      writeLog(`[game] ${line}`);
+      if (/Setting user:|Backend library: LWJGL/i.test(line)) sawSession = true;
+      if (/Sound engine started/i.test(line)) soundReady = true;
+      if (/Created: \d+x\d+(?:x\d+)?\s+\S*atlas/i.test(line)) atlasReady = true;
+      if (/Created: /.test(line)) createdCount += 1;
+
+      // 进存档阶段：内置服务器启动 → 生成地形 N% → 加载完成
+      const spawn = line.match(/Preparing spawn area:\s*(\d+)%/i);
+      if (spawn) {
+        worldLoading = true;
+        const progress = Number(spawn[1]);
+        if (progress !== lastProgress) {
+          lastProgress = progress;
+          sendEvent({
+            type: 'launch-stage',
+            versionId,
+            stage: 'world',
+            text: `正在进入存档 · 生成地形 ${progress}%`,
+            progress,
+          });
+        }
+      }
+      if (/Starting integrated minecraft server/i.test(line)) {
+        sendEvent({ type: 'launch-world', versionId, phase: 'loading', text: '正在启动内置服务器' });
+      }
+      if (/Loaded \d+ advancements|Saving chunks|Started serving/i.test(line)) {
+        if (!worldDone) {
+          worldDone = true;
+          sendEvent({ type: 'launch-world', versionId, phase: 'ready', text: '已进入存档' });
+        }
       }
     }
-  }, 1000);
+    const elapsed = Date.now() - launchTime;
+    if (!readySent) {
+      if (sawSession && !soundReady) notifyStage(`游戏已接管日志，正在初始化渲染（${Math.round(elapsed / 1000)} 秒）`);
+      else if (soundReady && !atlasReady) notifyStage('声音引擎已就绪，正在加载材质与界面');
+      const condReady = sawSession && soundReady && (atlasReady || createdCount >= 4) && elapsed >= minDelay;
+      if (condReady) {
+        if (!readyAt) readyAt = Date.now();
+        if (Date.now() - readyAt >= 1500) {
+          readySent = true;
+          sendEvent({ type: 'launch-ready', versionId });
+          notifyStage('已进入主界面，选存档后会自动显示进档进度');
+        }
+      }
+    }
+    // 游戏退出后停：进程不在了就不用再读
+    if (!launcher.runningIds().includes(versionId) && !worldLoading) stop();
+  }, 700);
   return stop;
 }
 
@@ -1111,16 +1165,28 @@ const handlers = {
       if (/Created: /.test(line)) readyState.created += 1;
       if (readyState.session && readyState.sound && (readyState.atlas || readyState.created >= 4)) fireReady();
     };
-    // 玩家开了「切到后台不暂停」才动 options.txt，而且第一次改之前会备份
-    const pausePatch = patchPauseOnLostFocus(content.versionRoot(gameDir(), id), settings.pauseOnLostFocus === true);
-    if (pausePatch.changed) writeLog(`[options] 已写入 pauseOnLostFocus:false（备份 ${pausePatch.backup}）`);
-    else if (settings.pauseOnLostFocus) writeLog(`[options] 未修改 options.txt：${pausePatch.reason}`);
+    // 默认就开：玩家要的是拍图/挂机不被暂停，而不是自己去设置里翻开关。
+    // 只改游戏真正会读的那个 options.txt（隔离实例在 versions/<id>，共用版本在 .minecraft 根目录）。
+    const launchRoot = content.isIsolated(gameDir(), id) ? content.versionRoot(gameDir(), id) : gameDir();
+    const pauseWanted = settings.pauseOnLostFocus !== false;
+    const pausePatch = patchPauseOnLostFocus(launchRoot, pauseWanted);
+    writeLog(`[options] ${path.join(launchRoot, 'options.txt')} → ${pausePatch.changed ? '已改为 false' : pausePatch.reason}`);
+    if (pausePatch.changed) writeLog(`[options] 已备份到 ${pausePatch.backup}`);
+    if (pausePatch.reason === 'no-options') {
+      // 第一次启动时游戏还没生成 options.txt：等它建好再写，下次启动就生效
+      setTimeout(() => {
+        const retry = patchPauseOnLostFocus(launchRoot, pauseWanted);
+        if (retry.changed) writeLog(`[options] 补写成功：${path.join(launchRoot, 'options.txt')}`);
+      }, 8000);
+    }
     const result = await launcher.launch(gameDir(), id, {
       settings,
       account: launchAccount,
       onStage: (payload) => sendEvent({ type: 'launch-stage', versionId: id, ...payload }),
       onLog: ({ stream, line }) => {
-        writeLog(`[${stream}] ${line}`);
+        // 游戏自己的日志行会由 startLogPump 以 [game] 写进会话日志，这里跳过，避免重复两份
+        const isGameLogLine = /\[[A-Za-z0-9 _-]+\/(INFO|WARN|ERROR|DEBUG|FATAL)\]/.test(String(line || ''));
+        if (!isGameLogLine) writeLog(`[${stream}] ${line}`);
         trackReady(String(line || ''));
         sendEvent({ type: 'launch-log', versionId: id, stream, line });
       },
@@ -1160,7 +1226,7 @@ const handlers = {
     writeLog(`=== 模组 ${result.modCount} 个（${result.modsDir}），内存 ${result.memory.min}–${result.memory.max} MB ===`);
     // 盯住游戏自己的 latest.log，等它真正进到主界面再告诉界面"已就绪"，
     // 这样黑屏期间玩家能看到"正在加载 / 已进入游戏"而不是干等
-    stopReadyWatch = watchGameReady(result.gameRoot, id, { since: startedAt, isDone: () => readyState.fired });
+    stopReadyWatch = startLogPump(result.gameRoot, id, { since: startedAt, writeLog });
     getStore().patch({ lastVersionId: id });
     getStore().pushNotification({
       title: '游戏已启动',
