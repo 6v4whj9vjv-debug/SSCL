@@ -16,6 +16,8 @@ const ROOT = path.resolve(__dirname, '..');
 const DIST = path.join(ROOT, 'dist');
 const VERSION = pkg.version;
 const SHORTCUT_NAME = 'SSCL';
+// dist 里会被当成产物的文件名（带版本号），清理和自检共用同一套规则
+const ARTIFACT_PATTERN = /^SSCL-(\d+\.\d+\.\d+)-(setup|portable)(?:\.exe)?(?:\.blockmap)?$/i;
 
 function log(...args) {
   console.log('[release]', ...args);
@@ -24,10 +26,9 @@ function log(...args) {
 // 删掉 dist 里其它版本的安装包 / 绿色版 / blockmap
 function cleanOldArtifacts() {
   if (!fs.existsSync(DIST)) return [];
-  const pattern = /^SSCL-(\d+\.\d+\.\d+)-(setup|portable)(?:\.exe)?(?:\.blockmap)?$/i;
   const removed = [];
   for (const name of fs.readdirSync(DIST)) {
-    const match = name.match(pattern);
+    const match = name.match(ARTIFACT_PATTERN);
     if (!match) continue;
     if (match[1] === VERSION) continue;
     try {
@@ -106,6 +107,76 @@ Get-ChildItem -LiteralPath $desktop -Filter '*.lnk' | Where-Object {
   };
 }
 
+// 读回桌面快捷方式当前指向（独立于 ensureShortcut 的写入结果，用于收尾后自检）
+function readShortcut() {
+  if (process.platform !== 'win32') return { lnk: '', exists: false, target: '', reason: '非 Windows 平台' };
+  const resultFile = path.join(process.env.TEMP || ROOT, `sscl-shortcut-read-${Date.now()}.json`);
+  const script = `
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+$desktop = [Environment]::GetFolderPath('Desktop')
+$lnk = Join-Path $desktop '${SHORTCUT_NAME}.lnk'
+if (-not (Test-Path -LiteralPath $lnk)) {
+  @{ lnk = $lnk; exists = $false; target = ''; workdir = '' } | ConvertTo-Json -Compress | Set-Content -LiteralPath ${psQuote(resultFile)} -Encoding UTF8
+  exit 0
+}
+$wsh = New-Object -ComObject WScript.Shell
+$sc = $wsh.CreateShortcut($lnk)
+@{ lnk = $lnk; exists = $true; target = $sc.TargetPath; workdir = $sc.WorkingDirectory } | ConvertTo-Json -Compress | Set-Content -LiteralPath ${psQuote(resultFile)} -Encoding UTF8
+`;
+  try {
+    runPowerShell(script);
+    const parsed = JSON.parse(fs.readFileSync(resultFile, 'utf8').replace(/^\uFEFF/, ''));
+    fs.rmSync(resultFile, { force: true });
+    return parsed;
+  } catch (err) {
+    fs.rmSync(resultFile, { force: true });
+    return { lnk: '', exists: false, target: '', warning: `读取快捷方式失败：${err.message}` };
+  }
+}
+
+// 收尾自检：当前版本的 setup/portable 都在、dist 没有旧版本残留、桌面快捷方式指向新的 portable
+function verify() {
+  const checks = [];
+  const problems = [];
+  const check = (name, ok, detail = '') => {
+    checks.push({ name, ok, detail });
+    if (!ok) problems.push(detail ? `${name}（${detail}）` : name);
+    return ok;
+  };
+
+  const setup = path.join(DIST, `SSCL-${VERSION}-setup.exe`);
+  const portable = path.join(DIST, `SSCL-${VERSION}-portable.exe`);
+  for (const [label, file] of [['安装版', setup], ['绿色版', portable]]) {
+    const exists = fs.existsSync(file);
+    const size = exists ? fs.statSync(file).size : 0;
+    check(`${label} ${path.basename(file)}`, exists && size > 0, exists ? `${(size / 1048576).toFixed(1)} MB` : '文件不存在');
+  }
+
+  const leftovers = fs.existsSync(DIST)
+    ? fs.readdirSync(DIST).filter((name) => {
+        const match = name.match(ARTIFACT_PATTERN);
+        return Boolean(match) && match[1] !== VERSION;
+      })
+    : [];
+  check('dist 里没有旧版本产物', leftovers.length === 0, leftovers.join(', '));
+
+  let shortcut = { lnk: '', target: '' };
+  if (process.platform === 'win32') {
+    shortcut = readShortcut();
+    const want = path.resolve(portable);
+    const got = shortcut.target ? path.resolve(shortcut.target) : '';
+    check(
+      `桌面快捷方式指向 ${path.basename(portable)}`,
+      Boolean(got) && got.toLowerCase() === want.toLowerCase(),
+      got || shortcut.warning || '读不到快捷方式目标'
+    );
+  }
+
+  return { ok: problems.length === 0, checks, problems, version: VERSION, shortcut };
+}
+
 function run() {
   const removed = cleanOldArtifacts();
   if (removed.length) log(`已清理旧版本产物：${removed.join(', ')}`);
@@ -121,6 +192,18 @@ function run() {
   return result;
 }
 
-if (require.main === module) run();
+if (require.main === module) {
+  run();
+  const report = verify();
+  for (const item of report.checks) {
+    log(`${item.ok ? '通过' : '失败'} ${item.name}${item.detail ? `（${item.detail}）` : ''}`);
+  }
+  if (!report.ok) {
+    console.error(`[release] 自检未通过：${report.problems.join('；')}`);
+    process.exitCode = 1;
+  } else {
+    log(`自检通过：桌面快捷方式 → ${report.shortcut.target || '(非 Windows 跳过)'}`);
+  }
+}
 
-module.exports = { run, cleanOldArtifacts, ensureShortcut, portablePath };
+module.exports = { run, verify, readShortcut, cleanOldArtifacts, ensureShortcut, portablePath };
