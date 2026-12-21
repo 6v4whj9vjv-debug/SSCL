@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
-const TARGETS = ['app', 'scripts', 'cli.js'];
+const TARGETS = ['app', 'scripts', 'test', 'cli.js'];
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'dist-offline', 'build', '.git', 'docs', 'data']);
 
 function walk(dir, out = []) {

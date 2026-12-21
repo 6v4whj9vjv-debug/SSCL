@@ -13,23 +13,19 @@ const path = require('path');
 
 const DEFAULT_DATA_ROOT = 'D:\\我的世界\\SSCL';
 
-function launcherDir() {
-  try {
-    const { app } = require('electron');
-    return app.isPackaged ? path.dirname(app.getPath('exe')) : app.getAppPath();
-  } catch (_) {
-    return process.cwd();
-  }
-}
+// 启动器所在目录：开发态项目根 / 安装版 exe 目录 / 绿色版 exe 目录（公共实现见 gamedir.js）
+const { launcherDir } = require('./gamedir');
 
 function dataRoot() {
   const custom = process.env.SSCL_DATA_DIR;
   if (custom && path.parse(custom).root) return path.resolve(custom);
   const local = path.join(launcherDir(), 'data');
+  // 绿色版（portable）：数据始终跟着 exe 走，不跟本机其他 SSCL 配置混在一起
+  const portable = Boolean(process.env.PORTABLE_EXECUTABLE_DIR);
   // 离线安装包：启动器旁边就有自带的 .minecraft，数据和游戏都跟着安装目录走，
   // 不跟本机其他 SSCL 配置混在一起
   const bundled = fs.existsSync(path.join(launcherDir(), '.minecraft', '.sscl-bundle.json'));
-  if (bundled || fs.existsSync(local)) return local;
+  if (portable || bundled || fs.existsSync(local)) return local;
   try {
     if (fs.existsSync(path.dirname(DEFAULT_DATA_ROOT))) return DEFAULT_DATA_ROOT;
   } catch (_) {

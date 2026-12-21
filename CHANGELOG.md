@@ -2,6 +2,32 @@
 
 遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`主版本.次版本.修订号`。所有日期为本地时间。
 
+## [0.1.5] - 2026-12-21
+
+这一版按另一轮 CLI / 多目录实测逐条修复：CLI 与 GUI 彻底共用配置、目录和 quickPlay 规则，补全帮助、文档和自动化测试，并重新打包 0.1.5 安装版。
+
+### 新增
+
+- **CLI 一次点击进世界**：`node cli.js launch <版本> --quick-play [存档名]`（不带存档名=最近改动的存档，带存档名=指定存档；存档不存在会报错并列出可选存档），`--no-quick-play` 本次停在主菜单。默认行为与 GUI 相同（配置 `quickPlay` 不为 `false` 时自动进档）；只对 MC 1.20+ 生效，不支持时给出明确原因。
+- **GUI 与 CLI 共用规则**：新增纯 Node 的 `app/core/quickplay.js`（版本判断、存档名校验、按 `level.dat` 修改时间选最近存档）与 `app/core/gamedir.js`（目录解析、下钻、探测与扫描）；`app/main.js` 的进档选择改调 `quickplay.js`，`paths.js` / `store.js` 改为从 `gamedir.js` 取公共实现并保持原导出兼容。
+- **CLI 完整帮助**：每个命令都支持 `--help` / `-h` 和 `help <命令>`，列出该命令自己的选项、说明与示例（退出码 0，不再落到「缺少版本 id」）；顶层帮助重写，说明 `--wait`、`--quick-play`、`--game-dir` 等通用参数。
+- **`node cli.js config [--json]`**：显示当前生效的数据目录、配置文件路径、游戏目录及其来源（命令行 / 配置选定 / 配置保存 / 自动探测）、版本数量、最近版本、账号、内存、quickPlay，专门排查「CLI 和 GUI 用的不是同一套目录/配置」。
+- **CLI 启动行为对齐**：`launch` 默认以后台脱离终端方式启动（`detached` + 隐藏 Java 控制台窗口 + `unref`），打印 PID 与日志位置后立即返回，关掉终端游戏也不会退出；`--wait` 前台运行、实时输出日志、返回游戏退出码。CLI 启动记录写入 `<数据目录>\logs\cli\sscl-cli-<版本>-<时间>.log`。
+- **磁盘二级目录扫描**：`scanGameDirs` 现在也能扫到「盘根 → 一级目录 → 二级目录 → `.minecraft`」这类目录（如 `D:\我的世界\我的世界启动器\.minecraft`），覆盖启动器放在「我的世界」文件夹里的常见布局，结果去重并按实例数排序。
+- **测试与 CI**：新增 `test/`（`node:test`，零新依赖）15 个用例，覆盖目录解析/扫描、quickPlay 规则、CLI 帮助/配置/错误提示，以及用真实 JDK 21 驱动无窗口 `Sleepy` 游戏 jar 的端到端启动（验证脱离终端后游戏收到 `--quickPlaySingleplayer`、`--wait` 返回退出码；无 JDK 21 自动跳过）。`npm test` 已接入 CI；`scripts/check.js` 检查范围加入 `test/`。
+- **安装版包含 CLI**：`build.files` 加入 `cli.js`，安装版/绿色版的 `resources\app.asar` 内可配合 `ELECTRON_RUN_AS_NODE=1` 使用（见 README「命令行（CLI）」）。
+- **文档**：README 新增 CLI 章节并更新到 0.1.5；`docs/项目结构.md` 补充 `gamedir.js`、`quickplay.js`、`cli.js` 与 `test/`。
+
+### 修复
+
+- **CLI 启动后停在主菜单**：`cmdLaunch` 之前不传 `quickPlay`，即使 GUI 开启了自动进档也不会进世界。现在与 GUI 共用解析结果并传给 `launcher.launch`。
+- **CLI 看不到当前整合包 / 与 GUI 目录口径不一致**：CLI 不再自己维护一套配置读取与目录探测，统一走 `paths.js` / `gamedir.js` / `store.js`；显式 `--game-dir` 与配置目录都会自动下钻到含 `versions` 的 `.minecraft`。「启动器旁边的 `.minecraft`」在纯 Node 下按 `cli.js` 所在目录（项目根）定位，不再受当前工作目录影响。
+- **手写 quickPlay 参数被重复追加**：`buildLaunch` 检测版本 json 与 `settings.gameArgs` 里已有的 `--quickPlay*`，玩家手写过就以玩家为准，不再追加第二份。
+- **绿色版数据目录串到本机其它配置**：检测到 `PORTABLE_EXECUTABLE_DIR` 时数据固定跟随绿色版 exe 目录。
+- **安装版 asar 内 CLI 定位错目录**：通过 `ELECTRON_RUN_AS_NODE` 运行 `resources\app.asar\cli.js` 时拿不到 Electron `app` 对象，`launcherDir()` 现在识别 `app.asar` 路径并定位到 exe 所在目录，数据目录 / 配置 / 游戏目录与 GUI 一致。
+- **CLI 参数缺失/错误时的提示**：缺少版本 id、找不到版本、非法存档名、存档不存在、版本不支持 quickPlay 均返回退出码 1 和中文原因及下一步命令（`list` / `launch --help` / 可选存档列表）。
+- **开发态配置与安装版配置说明**：CLI `config` 会直接显示游戏目录来源与实例数；开发仓库配置固定在 `D:\我的世界\.minecraft` 时，用 `--game-dir "D:\我的世界\我的世界启动器"` 可临时切到整合包目录且不改 `sscl.json`。
+
 ## [0.1.4] - 2026-12-21
 
 这一版按 0.1.3 玩家第四批实测逐条复现后修：目录改为"选一次就记住"、游戏窗口按显示缩放换算、黑屏期间进度持续变化、一次点击直接进档、异常退出给出原因与日志位置。

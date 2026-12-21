@@ -28,6 +28,9 @@ jobs:
       - name: 语法检查
         run: npm run check
 
+      - name: 单元测试（无 JDK 时自动跳过端到端启动用例）
+        run: npm test
+
       - name: CHANGELOG 提示（不阻断）
         continue-on-error: true
         shell: pwsh

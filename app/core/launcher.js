@@ -348,8 +348,10 @@ function buildLaunch(gameDir, versionId, options = {}) {
     jvmArgs.push('-Djava.library.path=' + nativesDir);
     jvmArgs.push('-cp', replacements.classpath);
   }
-  // 一次点击进世界：1.20+ 支持 --quickPlaySingleplayer，直接进上次玩的存档
-  if (options.quickPlay) {
+  // 一次点击进世界：1.20+ 支持 --quickPlaySingleplayer，直接进上次玩的存档。
+  // 玩家在「额外游戏参数」里手写过 --quickPlaySingleplayer 就以玩家为准，不再追加第二份
+  const hasQuickPlayArg = [...gameArgs, ...splitArgs(settings.gameArgs)].some((arg) => /^--quickPlay/i.test(String(arg)));
+  if (options.quickPlay && !hasQuickPlayArg) {
     gameArgs.push('--quickPlaySingleplayer', String(options.quickPlay));
   }
 
@@ -430,7 +432,7 @@ async function pickJava(requiredMajor, preferred) {
   return { java: best, fallback, required };
 }
 
-async function launch(gameDir, versionId, { settings, account, onLog, onExit, onStage, javaPath, quickPlay }) {
+async function launch(gameDir, versionId, { settings, account, onLog, onExit, onStage, javaPath, quickPlay, detached = false }) {
   const built = buildLaunch(gameDir, versionId, { settings, account, quickPlay });
   const stage = (id, text, detail) => onStage && onStage({ stage: id, text, detail: detail || '' });
   const required = built.javaRequired;
@@ -462,12 +464,21 @@ async function launch(gameDir, versionId, { settings, account, onLog, onExit, on
   const cwd = built.gameRoot;
   if (onLog) onLog({ stream: 'launcher', line: `[SSCL] 工作目录: ${cwd}` });
   stage('spawn', '正在启动游戏进程', `${path.basename(java)} · 内存 ${built.memory.max} MB`);
-  const child = spawn(java, built.args, { cwd, windowsHide: false, stdio: ['ignore', 'pipe', 'pipe'] });
+  // detached：给游戏自己的进程组 + 隐藏 java 控制台窗口 + 不接管道（CLI 默认用法：启动后立刻返回，关掉终端游戏也不退出）。
+  // --wait / GUI 仍用管道接 stdout/stderr，实时显示日志。
+  const child = spawn(java, built.args, {
+    cwd,
+    windowsHide: detached,
+    detached,
+    stdio: detached ? 'ignore' : ['ignore', 'pipe', 'pipe'],
+  });
+  // 脱离模式必须 unref，否则 Node 事件循环会被子进程句柄挂住，CLI 启动完不会退出
+  if (detached) child.unref();
   running.set(versionId, { child, pid: child.pid, startedAt: Date.now(), gameDir: cwd, logFile: '' });
   const stdoutLines = createLineReader((line) => onLog && onLog({ stream: 'stdout', line }));
   const stderrLines = createLineReader((line) => onLog && onLog({ stream: 'stderr', line }));
-  child.stdout.on('data', (chunk) => stdoutLines.push(chunk));
-  child.stderr.on('data', (chunk) => stderrLines.push(chunk));
+  if (child.stdout) child.stdout.on('data', (chunk) => stdoutLines.push(chunk));
+  if (child.stderr) child.stderr.on('data', (chunk) => stderrLines.push(chunk));
   child.on('exit', (code, signal) => {
     stdoutLines.flush();
     stderrLines.flush();
@@ -497,6 +508,7 @@ async function launch(gameDir, versionId, { settings, account, onLog, onExit, on
     isolated: built.isolated,
     javaRequired: required,
     quickPlay: quickPlay || '',
+    detached,
   };
 }
 

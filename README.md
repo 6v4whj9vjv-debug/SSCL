@@ -2,7 +2,7 @@
 
 一个干净、无广告的 Minecraft 启动器：版本管理、整合包、模组/资源包/光影/地图下载、联机大厅、一键安装包，全部内置，不塞推广位。
 
-- 当前版本：**0.1.1**
+- 当前版本：**0.1.5**
 - 平台：Windows 10/11（x64）
 - 协议：[MIT](LICENSE)
 
@@ -20,7 +20,7 @@
 - 进入游戏后右下角常驻运行卡片：运行时长、模组数、内存、PID，可查看日志／停止／收起
 - 内存填写超过物理内存会被拦下；内置内存推荐与 JVM 预设（G1GC / 低内存 / 低延迟）
 - 崩溃时给出退出码、崩溃原因、崩溃报告路径，可直接打开
-- 启动前二次确认（可关闭），启动中可取消，进程树整体管理
+- 默认一次点击直接进档（MC 1.20+ 自动进入最近存档，可关闭 / 可指定存档），启动中可取消，进程树整体管理
 
 **整合包与内容**
 - 版本隔离：每个实例可以独立 `mods`/`saves`，也可与全局共用；界面上直接显示模组归属与数量
@@ -73,11 +73,33 @@
 npm ci            # 或 npm install
 npm start         # 开发模式启动
 npm run check     # 语法检查（CI 也跑这个）
+npm test          # 单元测试 + CLI 端到端启动测试（无 JDK 21 时跳过端到端）
 npm run build     # 打包 Windows 安装版 + 绿色版到 dist\
 npm run build:offline  # 生成一键包（需要本机已有可用的 .minecraft 与 JDK 21）
 ```
 
 打包脚本会自动使用 npmmirror 镜像与本地缓存（默认 `D:\开发缓存`，可用 `SSCL_CACHE_ROOT` 覆盖），打包成功后重建桌面快捷方式并清理旧版本产物。
+
+## 命令行（CLI）
+
+`cli.js` 与 GUI 共用同一套配置（`<数据目录>\sscl.json`）、游戏目录解析（`app/core/gamedir.js`）和快速进档规则（`app/core/quickplay.js`），适合脚本 / 排障 / 不想开窗口时启动游戏。每个命令都支持 `--help`：
+
+```powershell
+node cli.js config                      # 先看当前生效的数据目录 / 配置文件 / 游戏目录及其来源
+node cli.js list                        # 列出当前游戏目录里的版本
+node cli.js list --game-dir "D:\我的世界\我的世界启动器"
+node cli.js launch 1.21.1               # 后台启动并立即返回，默认与 GUI 一样直接进最近存档
+node cli.js launch 1.21.1 --wait        # 前台运行、实时输出日志，直到游戏退出并返回退出码
+node cli.js launch 1.21.1 --quick-play "新的世界"   # 指定存档；存档不存在会列出可选存档
+node cli.js launch 1.21.1 --no-quick-play            # 这次停在主菜单
+node cli.js launch 1.21.1 --memory 4096 --java "C:\Program Files\Java\jdk-21\bin\java.exe"
+node cli.js doctor 1.21.1               # 检查依赖与 Java 版本
+```
+
+- `--game-dir` 可写在任意命令后，临时覆盖配置（不改 `sscl.json`），同样会自动下钻到含 `versions` 的 `.minecraft`。
+- 不带 `--wait` 时游戏进程脱离终端，关掉终端游戏也不会退出；日志在 `<数据目录>\logs\cli`。
+- `launch` 遇到缺少版本、存档不存在、版本不支持 quickPlay（1.20 以下）等情况会给出中文原因与下一步提示。
+- 打包进安装版 / 绿色版的 `resources\app.asar\cli.js` 可通过 `$env:ELECTRON_RUN_AS_NODE=1; & "D:\SSCL\SSCL.exe" "D:\SSCL\resources\app.asar\cli.js" config` 运行（开发仓库里直接 `node cli.js`）。
 
 ## 常见问题
 
@@ -112,6 +134,7 @@ app/            主进程与渲染进程
   core/         业务逻辑（启动、下载、版本、联机、更新…）
   renderer/     界面（原生 ESM 页面）
 scripts/        打包与发版脚本
+test/           单元测试与 CLI 端到端测试（node:test，无额外依赖）
 docs/           文档与截图
 .github/        Issue/PR 模板与 Actions
 ```

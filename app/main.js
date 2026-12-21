@@ -22,6 +22,7 @@ const skinshop = require('./core/skinshop');
 const updateApi = require('./core/update');
 const memoryHint = require('./core/memory');
 const appinfo = require('./core/appinfo');
+const quickPlayApi = require('./core/quickplay');
 
 const isDev = process.argv.includes('--dev');
 const APP_ICON = path.join(__dirname, 'assets', 'icon.ico');
@@ -1255,25 +1256,23 @@ const handlers = {
     const windowScale = (screen.getPrimaryDisplay().scaleFactor || 1) > 1 ? screen.getPrimaryDisplay().scaleFactor : 1;
     writeLog(`[window] 显示缩放 ${Math.round(windowScale * 100)}%，游戏窗口按 ${settings.window ? settings.window.width : 1280}×${settings.window ? settings.window.height : 800} 传给游戏`);
 
-    // 一次点击进世界：1.20+ 支持 quickPlay，直接进最近改动的那个存档（没存档或版本太老就不加参数）
+    // 一次点击进世界：1.20+ 支持 quickPlay，直接进最近改动的那个存档（没存档或版本太老就不加参数）。
+    // 选存档/版本判断与 CLI 共用 app/core/quickplay.js，两边不会再出现「GUI 直接进档、CLI 停主菜单」的差异
     let quickPlay = '';
-    if (settings.quickPlay !== false) {
-      try {
-        const mcVersion = versionsApi.resolveVersion(gameDir(), id).info.mcVersion || '';
-        const match = String(mcVersion).match(/^(\d+)\.(\d+)/);
-        const supported = match && (Number(match[1]) > 1 || Number(match[2]) >= 20);
-        if (supported) {
-          const savesDir = path.join(launchRoot, 'saves');
-          const saves = fs
-            .readdirSync(savesDir, { withFileTypes: true })
-            .filter((entry) => entry.isDirectory() && fs.existsSync(path.join(savesDir, entry.name, 'level.dat')))
-            .map((entry) => ({ name: entry.name, time: fs.statSync(path.join(savesDir, entry.name, 'level.dat')).mtimeMs }))
-            .sort((a, b) => b.time - a.time);
-          if (saves.length) quickPlay = saves[0].name;
-        }
-      } catch (_) {
-        quickPlay = '';
-      }
+    try {
+      const mcVersion = versionsApi.resolveVersion(gameDir(), id).info.mcVersion || '';
+      const target = quickPlayApi.resolveQuickPlay({
+        launchRoot,
+        mcVersion,
+        enabled: settings.quickPlay !== false,
+      });
+      quickPlay = target.save;
+      if (quickPlay) writeLog(`[quickPlay] 将直接进入存档「${quickPlay}」`);
+      else if (target.reason === 'unsupported-version') writeLog(`[quickPlay] MC ${mcVersion} 不支持 quickPlay，停在主菜单`);
+      else if (target.reason === 'no-saves') writeLog('[quickPlay] 没有可用存档，停在主菜单');
+    } catch (err) {
+      quickPlay = '';
+      writeLog(`[quickPlay] 读取存档失败（继续启动到主菜单）：${err.message}`);
     }
     const recentLines = [];
     const result = await launcher.launch(gameDir(), id, {
