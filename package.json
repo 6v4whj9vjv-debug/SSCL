@@ -1,7 +1,7 @@
 {
   "name": "sscl",
   "productName": "SSCL",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "SSCL - 一个干净、无广告的 Minecraft 启动器（自研整合包发行版）",
   "main": "app/main.js",
   "author": "jiuciuij",
